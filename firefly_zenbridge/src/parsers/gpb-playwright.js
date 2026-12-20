@@ -107,6 +107,19 @@ async function clickContinueButton(page) {
   return false;
 }
 
+async function clickSkipAccessCodeButton(page) {
+  const skipBtn = page
+    .locator(
+      'button:has-text("Создать позже"), a:has-text("Создать позже"), [role="button"]:has-text("Создать позже"), button:has-text("Настроить позже"), button:has-text("Пропустить"), a:has-text("Пропустить")'
+    )
+    .first();
+  if (await skipBtn.isVisible().catch(() => false)) {
+    await skipBtn.click().catch(() => {});
+    return true;
+  }
+  return false;
+}
+
 async function detectAuthScreen(page) {
   return page
     .evaluate(() => {
@@ -158,27 +171,48 @@ async function detectAuthScreen(page) {
           );
         });
 
+      const isAccessCodeCreate =
+        /создайте\s+код\s+доступа|придумайте\s+код\s+доступа|установите\s+код\s+доступа|код\s+для\s+быстрого\s+входа/.test(
+          lower
+        ) || /создать\s+позже/.test(lower);
+      const isAccessCodeRepeat =
+        /повторите\s+код\s+доступа|подтвердите\s+код\s+доступа/.test(lower);
+      const isAccessCodeEnter =
+        /введите\s+код\s+доступа/.test(lower) &&
+        !isAccessCodeCreate &&
+        !isAccessCodeRepeat;
+
       const isOtpText = /код из смс|смс|sms|код подтвержден|push|пуш|введите код|отправили код/.test(
         lower
       );
-      const isPasswordText = /введите пароль|пароль|код доступа|придумайте код|пин-код|pin/.test(
-        lower
-      );
+      const isPasswordText = /введите пароль|пароль|пин-код|pin/.test(lower);
       const isCardText = /номер карты|введите.*карты|данные карты/.test(lower);
       const isWafForbidden =
         /forbidden|access denied|request rejected/.test(lower) && text.length < 400;
       const isCaptcha = /капча|captcha|подозрительная активность|доступ ограничен/.test(lower);
       const isLoginUrl = /\/login|\/auth/i.test(url);
 
+      // Важно: вёрстка ГПБ ставит autocomplete="one-time-code" даже на поля "код доступа",
+      // поэтому экраны кода доступа ОБЯЗАТЕЛЬНО проверяются раньше, чем SMS/Push OTP.
       let kind = 'unknown';
       if (isWafForbidden) kind = 'waf';
       else if (isCaptcha) kind = 'captcha';
-      else if (hasOtpInput || (isOtpText && visibleInputs.length > 0 && !hasPhone)) kind = 'otp';
-      else if (hasPassword || (isPasswordText && visibleInputs.length > 0 && !hasPhone)) {
+      else if (isAccessCodeCreate && !hasPhone) kind = 'access_code_create';
+      else if (isAccessCodeRepeat && visibleInputs.length > 0 && !hasPhone) {
+        kind = 'access_code_repeat';
+      } else if (isAccessCodeEnter && visibleInputs.length > 0 && !hasPhone) {
+        kind = 'access_code';
+      } else if (hasPassword || (isPasswordText && visibleInputs.length > 0 && !hasPhone)) {
         kind = 'password';
-      } else if (isCardText && visibleInputs.length > 0 && !hasPhone) kind = 'card';
-      else if (hasPhone) kind = 'phone';
-      else if (!isLoginUrl && text.length > 100 && visibleInputs.length === 0) kind = 'authenticated';
+      } else if (hasOtpInput || (isOtpText && visibleInputs.length > 0 && !hasPhone)) {
+        kind = 'otp';
+      } else if (isCardText && visibleInputs.length > 0 && !hasPhone) {
+        kind = 'card';
+      } else if (hasPhone) {
+        kind = 'phone';
+      } else if (!isLoginUrl && text.length > 100 && visibleInputs.length === 0) {
+        kind = 'authenticated';
+      }
 
       return {
         kind,
@@ -188,6 +222,7 @@ async function detectAuthScreen(page) {
         hasPhone,
         hasPassword,
         hasOtpInput,
+        hasSkipAccessCode: /создать\s+позже|настроить\s+позже/.test(lower),
         textPreview: text.slice(0, 600),
       };
     })
@@ -199,6 +234,7 @@ async function detectAuthScreen(page) {
       hasPhone: false,
       hasPassword: false,
       hasOtpInput: false,
+      hasSkipAccessCode: false,
       textPreview: '',
     }));
 }
@@ -309,6 +345,7 @@ export async function runGpbPlaywright({
   let domDiagnostics = null;
   let fatalError = null;
   let finalUrl = entryUrl;
+  const authStepsDone = [];
 
   let context = null;
   let page = null;
@@ -421,6 +458,7 @@ export async function runGpbPlaywright({
         networkRequestsRecorded: networkTrace.length,
       },
       blockedHosts,
+      authStepsDone,
       endpoints: capturedEndpoints.slice(0, 40),
       domDiagnostics,
       consoleMessages: consoleMessages.slice(0, 40),
@@ -695,10 +733,26 @@ export async function runGpbPlaywright({
       await cookieClose.click().catch(() => {});
     }
 
-    // Многошаговая авторизация: телефон -> SMS/Push-код -> пароль/код доступа/номер карты
-    const attempts = { phone: 0, otp: 0, password: 0, card: 0 };
-    const authStepsDone = [];
-    for (let step = 0; step < 6; step += 1) {
+    // Многошаговая авторизация: телефон -> SMS/Push-код -> пароль -> создание/пропуск кода доступа -> повтор кода -> ЛК
+    const attempts = {
+      phone: 0,
+      otp: 0,
+      password: 0,
+      card: 0,
+      access_code: 0,
+      access_code_create: 0,
+      access_code_repeat: 0,
+    };
+    const interactiveKinds = [
+      'phone',
+      'otp',
+      'password',
+      'card',
+      'access_code',
+      'access_code_create',
+      'access_code_repeat',
+    ];
+    for (let step = 0; step < 10; step += 1) {
       authState = await detectAuthScreen(page);
       if (accountsMap.size > 0 || authState.kind === 'authenticated') {
         break;
@@ -716,13 +770,27 @@ export async function runGpbPlaywright({
         throw new Error('GPB_ANTIFRAUD_CHALLENGE');
       }
 
-      if (!['phone', 'otp', 'password', 'card'].includes(authState.kind)) {
+      if (!interactiveKinds.includes(authState.kind)) {
         if (!authState.isLoginUrl) break;
         await page.waitForTimeout(1500);
         continue;
       }
 
       const kind = authState.kind;
+
+      // На экране «Создайте код доступа» сначала пытаемся пропустить шаг через «Создать позже»
+      if (kind === 'access_code_create' && authState.hasSkipAccessCode) {
+        await saveScreenshot('skip_access_code_prompt');
+        const skipped = await clickSkipAccessCodeButton(page);
+        if (skipped) {
+          logger.info('gpb', 'На экране «Создайте код доступа» автоматически нажата кнопка «Создать позже»');
+          authStepsDone.push('access_code_skipped');
+          await page.waitForTimeout(2500);
+          await saveScreenshot('after_skip_access_code');
+          continue;
+        }
+      }
+
       if (attempts[kind] >= 2) {
         diagnosis = 'AUTH_FAILED';
         await saveScreenshot(`auth_stuck_${kind}`);
@@ -766,22 +834,57 @@ export async function runGpbPlaywright({
                 : 'Введите одноразовый SMS/Push-код от Газпромбанка',
           });
           await fillGpbOtp(page, code, authState.singleCharOtpCount);
-          await page.waitForTimeout(600);
-          await clickContinueButton(page);
+          await page.waitForTimeout(900);
+          if ((await detectAuthScreen(page)).kind === 'otp') {
+            await clickContinueButton(page);
+          }
           authStepsDone.push('otp');
         } else if (kind === 'password') {
           diagnosis = 'PASSWORD_REQUIRED';
-          logger.info('gpb', 'Газпромбанк запросил пароль / код доступа — ожидание ввода на веб-странице');
+          logger.info('gpb', 'Газпромбанк запросил пароль — ожидание ввода на веб-странице');
           const pwd = await otpQueue.requestInput({
             source: 'gazprombank',
             kind: 'password',
-            prompt: 'Введите пароль или код доступа к личному кабинету Газпромбанка',
+            prompt: 'Введите пароль к личному кабинету Газпромбанка',
           });
           const pwdInput = page.locator('input[type="password"]').first();
           await pwdInput.click({ timeout: 10000 }).catch(() => {});
           await pwdInput.fill(pwd);
           await clickContinueButton(page);
           authStepsDone.push('password');
+        } else if (kind === 'access_code_create') {
+          diagnosis = 'ACCESS_CODE_CREATE';
+          logger.info('gpb', 'Газпромбанк просит придумать 4-значный код доступа (кнопка пропуска не найдена)');
+          const pin = await otpQueue.requestInput({
+            source: 'gazprombank',
+            kind: 'access_code_create',
+            prompt: 'Придумайте 4-значный код доступа для входа в ГПБ (запомните его — на следующем шаге банк попросит повторить)',
+          });
+          await fillGpbOtp(page, pin, authState.singleCharOtpCount);
+          authStepsDone.push('access_code_create');
+        } else if (kind === 'access_code_repeat') {
+          diagnosis = 'ACCESS_CODE_REPEAT';
+          logger.info('gpb', 'Газпромбанк просит повторить придуманный код доступа');
+          const pinRepeat = await otpQueue.requestInput({
+            source: 'gazprombank',
+            kind: 'access_code_repeat',
+            prompt:
+              attempts.access_code_repeat > 1
+                ? 'Коды не совпали или форма не приняла ввод — повторите 4-значный код доступа'
+                : 'Повторите тот же 4-значный код доступа, который вы задали на предыдущем шаге',
+          });
+          await fillGpbOtp(page, pinRepeat, authState.singleCharOtpCount);
+          authStepsDone.push('access_code_repeat');
+        } else if (kind === 'access_code') {
+          diagnosis = 'ACCESS_CODE_REQUIRED';
+          logger.info('gpb', 'Газпромбанк запросил ранее созданный код доступа');
+          const pin = await otpQueue.requestInput({
+            source: 'gazprombank',
+            kind: 'access_code',
+            prompt: 'Введите ваш 4-значный код доступа от Газпромбанка',
+          });
+          await fillGpbOtp(page, pin, authState.singleCharOtpCount);
+          authStepsDone.push('access_code');
         } else if (kind === 'card') {
           diagnosis = 'CARD_REQUIRED';
           logger.info('gpb', 'Газпромбанк запросил номер карты для первого входа');
@@ -828,7 +931,7 @@ export async function runGpbPlaywright({
     if (
       postAuthState.isLoginUrl &&
       accountsMap.size === 0 &&
-      ['phone', 'otp', 'password', 'card'].includes(postAuthState.kind)
+      interactiveKinds.includes(postAuthState.kind)
     ) {
       diagnosis = 'LOGIN_REQUIRED';
       await saveScreenshot('login_still_required');
