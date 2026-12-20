@@ -52,8 +52,11 @@ export function sanitizeAccountMappings(list) {
     if (!bankAccountId || seenIds.has(bankAccountId)) continue;
     seenIds.add(bankAccountId);
 
-    const bankName = String(item.bankName || 'Счёт ГПБ').trim().slice(0, 120);
-    const fireflyName = String(item.fireflyName || bankName).trim().slice(0, 120);
+    const bankName = String(item.bankName || '').trim().slice(0, 120);
+    if (!bankName || /^\[object\s+object\]$/i.test(bankName)) continue;
+    const rawFireflyName = String(item.fireflyName || bankName).trim().slice(0, 120);
+    const fireflyName =
+      !rawFireflyName || /^\[object\s+object\]$/i.test(rawFireflyName) ? bankName : rawFireflyName;
     const last4 = String(item.last4 || '').replace(/\D/g, '').slice(-4);
     const currency = String(item.currency || 'RUB').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 3) || 'RUB';
     const kind = ['card', 'savings', 'deposit', 'current', 'credit'].includes(item.kind)

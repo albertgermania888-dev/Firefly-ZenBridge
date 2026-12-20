@@ -95,9 +95,12 @@ export class SyncEngine {
       const result = await this.fetchGpb({ interactive, dumpOnly });
       const fetchedAccounts = result.accounts || [];
 
-      // Сохраняем полный каталог обнаруженных карт и счетов для выбора в веб-интерфейсе
+      // Сохраняем каталог обнаруженных карт и счетов (при свежем ответе банка заменяем мусорные старые записи)
       const existingDiscovered = loadDiscoveredAccounts(this.config);
-      const mergedDiscovered = mergeAccountsWithMappings(fetchedAccounts, existingDiscovered);
+      const mergedDiscovered =
+        fetchedAccounts.length > 0
+          ? mergeAccountsWithMappings(fetchedAccounts, [])
+          : existingDiscovered;
       if (mergedDiscovered.length > 0) {
         saveDiscoveredAccounts(this.config, mergedDiscovered);
       }
@@ -167,8 +170,23 @@ export class SyncEngine {
       let skippedDuplicates = 0;
       let transfers = 0;
       let pushErrors = 0;
+      const previewOnly = Boolean(dumpOnly || interactive);
 
-      if (!dumpOnly && this.firefly.isConfigured()) {
+      if (result.dateWindow) {
+        this.logger.info(
+          'sync',
+          `Период выборки операций: ${result.dateWindow.from} — ${result.dateWindow.to} (${result.dateWindow.lookbackDays} дн.)`
+        );
+      }
+
+      if (interactive && !dumpOnly) {
+        this.logger.info(
+          'sync',
+          `Первичное подключение: найдено счетов/карт=${catalog.length}, операций в окне=${mappedRawTx.length}. Запись в Firefly III пропущена до проверки счетов — отметьте нужные счета в блоке 2, нажмите «Сохранить счета», затем «Синхронизировать ГПБ».`
+        );
+      }
+
+      if (!previewOnly && this.firefly.isConfigured()) {
         const accountIdMap = new Map();
         const existingFireflyAccounts = await this.firefly.listAccounts('asset', true).catch(() => []);
         for (const fa of existingFireflyAccounts) {
@@ -256,7 +274,9 @@ export class SyncEngine {
         pushErrors,
         blockedThirdParty: result.blockedThirdParty || 0,
         endpointsCount: result.endpoints?.length || 0,
-        dryRun: !this.firefly.isConfigured(),
+        dateWindow: result.dateWindow || null,
+        previewOnly,
+        dryRun: !this.firefly.isConfigured() || previewOnly,
       };
 
       state.gpbConnected = catalog.length > 0 || mappedRawTx.length > 0;

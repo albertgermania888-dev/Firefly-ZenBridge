@@ -327,6 +327,7 @@ export async function runGpbPlaywright({
 
   const entryUrl = resolveSafeEntryUrl(config.gpbEntryUrl);
   const capturedEndpoints = [];
+  const schemaSamples = {};
   const accountsMap = new Map();
   const rawOperations = [];
   const networkTrace = [];
@@ -345,6 +346,7 @@ export async function runGpbPlaywright({
   let domDiagnostics = null;
   let fatalError = null;
   let finalUrl = entryUrl;
+  let dateWindowInfo = null;
   const authStepsDone = [];
 
   let context = null;
@@ -457,9 +459,11 @@ export async function runGpbPlaywright({
         blockedThirdParty,
         networkRequestsRecorded: networkTrace.length,
       },
+      dateWindow: dateWindowInfo,
       blockedHosts,
       authStepsDone,
       endpoints: capturedEndpoints.slice(0, 40),
+      schemaSamples,
       domDiagnostics,
       consoleMessages: consoleMessages.slice(0, 40),
       pageErrors: pageErrors.slice(0, 20),
@@ -642,19 +646,29 @@ export async function runGpbPlaywright({
         const json = await response.json().catch(() => null);
         if (!json || typeof json !== 'object') return;
 
-        const pathHint = parsedUrl.pathname.slice(0, 120);
-        if (
-          /operation|history|transaction|product|account|card|saving|deposit|balance|credit|wallet/i.test(
-            pathHint
-          )
-        ) {
+        const pathHint = parsedUrl.pathname.slice(0, 140);
+        const endpointKind = classifyGpbEndpoint(pathHint);
+        if (endpointKind !== 'ignore') {
           capturedEndpoints.push({
             path: pathHint,
+            kind: endpointKind,
             status: response.status(),
             topKeys: Object.keys(json).slice(0, 12),
           });
-          extractAccountsFromPayload(json, accountsMap, config);
-          extractOperationsFromPayload(json, rawOperations, accountsMap, config);
+          // Сохраняем только обезличенную схему (ключи и типы, без значений!)
+          if (
+            ['cards', 'accounts', 'deposits', 'operations'].includes(endpointKind) &&
+            !schemaSamples[pathHint] &&
+            Object.keys(schemaSamples).length < 10
+          ) {
+            schemaSamples[pathHint] = extractSchemaSample(json, 5);
+          }
+          if (['cards', 'accounts', 'deposits'].includes(endpointKind)) {
+            extractAccountsFromPayload(json, accountsMap, config, endpointKind);
+          }
+          if (endpointKind === 'operations' || endpointKind === 'generic') {
+            extractOperationsFromPayload(json, rawOperations, accountsMap, config);
+          }
         }
       } catch {
         // Игнорируем потоковые/прерванные ответы
@@ -960,17 +974,43 @@ export async function runGpbPlaywright({
 
       if (rawOperations.length === 0) {
         usedDomFallback = true;
-        logger.warn('gpb', 'JSON-операции не перехвачены — запуск DOM fallback');
+        logger.warn('gpb', 'JSON-операции не перехвачены — запуск DOM fallback (historyCell)');
         const domOps = await scrapeDomFallback(page, accountsMap, config);
         rawOperations.push(...domOps);
       }
     }
 
+    // Применяем фильтр периода синхронизации (lookbackDays)
+    const lookbackDays = Math.max(1, Math.min(365, Number(config.lookbackDays) || 14));
+    const filtered = filterOperationsByLookback(rawOperations, lookbackDays);
+    const finalOperations = filtered.operations;
+    dateWindowInfo = {
+      lookbackDays,
+      from: filtered.from,
+      to: filtered.to,
+      operationsBeforeFilter: rawOperations.length,
+      operationsAfterFilter: finalOperations.length,
+      filteredOut: filtered.filteredOut,
+      note:
+        lookbackDays > 30
+          ? 'Стандартный экран истории ГПБ загружает ~1 месяц; для более глубокого периода выберите диапазон в ЛК.'
+          : null,
+    };
+    if (lookbackDays > 30) {
+      logger.info('gpb', dateWindowInfo.note);
+    }
+    if (filtered.filteredOut > 0) {
+      logger.info(
+        'gpb',
+        `Фильтр периода (${lookbackDays} дн., ${filtered.from} — ${filtered.to}): оставлено=${finalOperations.length}, отсеяно старых=${filtered.filteredOut}`
+      );
+    }
+
     await captureDomDiagnostics();
     await saveScreenshot(dumpOnly ? 'dump' : 'complete');
 
-    const discoveredAccounts = [...accountsMap.values()];
-    if (discoveredAccounts.length > 0 || rawOperations.length > 0) {
+    const discoveredAccounts = [...accountsMap.values()].filter((a) => isReadableName(a.bankName));
+    if (discoveredAccounts.length > 0 || finalOperations.length > 0) {
       diagnosis = 'OK';
     } else if (diagnosis !== 'LOGIN_REQUIRED') {
       diagnosis = 'NO_DATA_EXTRACTED';
@@ -987,9 +1027,11 @@ export async function runGpbPlaywright({
             url: sanitizeUrlForDebug(page.url()),
             mainNavStatus,
             diagnosis,
+            dateWindow: dateWindowInfo,
             blockedThirdPartyRequests: blockedThirdParty,
             blockedHosts,
             endpoints: capturedEndpoints,
+            schemaSamples,
             accountsFound: discoveredAccounts.map((a) => ({
               bankAccountId: a.bankAccountId,
               bankName: a.bankName,
@@ -998,7 +1040,7 @@ export async function runGpbPlaywright({
               last4: a.last4,
               currency: a.currency,
             })),
-            operationsCount: rawOperations.length,
+            operationsCount: finalOperations.length,
             usedDomFallback,
           },
           null,
@@ -1009,7 +1051,7 @@ export async function runGpbPlaywright({
 
     logger.info(
       'gpb',
-      `Сессия завершена: статус=${mainNavStatus ?? '?'}, диагноз=${diagnosis}, счетов/карт=${discoveredAccounts.length}, операций=${rawOperations.length}, заблокировано 3-х лиц=${blockedThirdParty}`
+      `Сессия завершена: статус=${mainNavStatus ?? '?'}, диагноз=${diagnosis}, счетов/карт=${discoveredAccounts.length}, операций=${finalOperations.length} (всего найдено=${rawOperations.length}, период=${lookbackDays} дн.), заблокировано 3-х лиц=${blockedThirdParty}`
     );
 
     return {
@@ -1017,8 +1059,9 @@ export async function runGpbPlaywright({
       transport: usedDomFallback ? 'playwright-dom' : 'playwright-json',
       diagnosis,
       mainNavStatus,
+      dateWindow: dateWindowInfo,
       accounts: discoveredAccounts,
-      transactions: rawOperations,
+      transactions: finalOperations,
       endpoints: capturedEndpoints,
       blockedThirdParty,
       dumpFile,
@@ -1062,24 +1105,112 @@ export function clearGpbSession(config, logger) {
   logger.info('gpb', 'Сессия, профиль Chromium и локальные отладочные файлы удалены');
 }
 
-function detectProductKind(rawName, rawType) {
+const IGNORED_ENDPOINT_RE =
+  /\/(order|orders|loyalty|bonus|bonuses|nbo|banners|education|tariff|tariffs|feature|features|personal\/info|getusersettings|getscenario|selector|introslide|chat|notification|notifications|document|documents|offer|offers|promo)\b|settings\.json$|meta\.json$/i;
+
+const IGNORED_ACCOUNT_SUBKEYS_RE =
+  /^(tariff|tariffs|rate|rates|conditions|limits|limit|bonus|bonuses|loyalty|cashback|promo|promotions|offers|offer|banners|banner|notifications|settings|meta|error|errors|actions|badges|features|design|image|images|icon|icons|tags|links|documents|restrictions|permissions|privileges|program|programs|interest|schedule|history|operations|transactions)$/i;
+
+const CANCELLED_STATUS_RE = /cancel|declin|reject|fail|error|revers|void|отмен|отклон/i;
+
+export function pickText(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') {
+    const s = val.replace(/\s+/g, ' ').trim();
+    if (!s || /^\[object\s+object\]$/i.test(s)) return '';
+    return s;
+  }
+  if (typeof val === 'number') return '';
+  if (typeof val === 'object' && !Array.isArray(val)) {
+    const keys = [
+      'value',
+      'text',
+      'displayName',
+      'shortName',
+      'longName',
+      'name',
+      'title',
+      'label',
+      'ru',
+      'alias',
+    ];
+    for (const k of keys) {
+      if (typeof val[k] === 'string') {
+        const s = val[k].replace(/\s+/g, ' ').trim();
+        if (s && !/^\[object\s+object\]$/i.test(s)) return s;
+      }
+    }
+  }
+  return '';
+}
+
+export function isReadableName(val) {
+  const s = pickText(val);
+  if (!s || s.length < 2) return false;
+  if (/^\[object\s+object\]$/i.test(s)) return false;
+  return /[A-Za-zА-Яа-яЁё0-9]/.test(s);
+}
+
+export function classifyGpbEndpoint(pathname) {
+  const p = String(pathname || '').toLowerCase();
+  if (!p) return 'ignore';
+  if (IGNORED_ENDPOINT_RE.test(p)) return 'ignore';
+  if (/\/client\/card\/list\b/.test(p)) return 'cards';
+  if (/\/client\/account\/list\b/.test(p)) return 'accounts';
+  if (/\/client\/deposit\/list\b/.test(p)) return 'deposits';
+  if (/\/operation\/list\b|\/operation\/history\b|\/transaction\/list\b|\/history\/operation/.test(p)) {
+    return 'operations';
+  }
+  if (/\/client\/(credit|loan|wallet|saving)\/list\b/.test(p)) return 'accounts';
+  return 'ignore';
+}
+
+export function extractSchemaSample(node, maxDepth = 5, depth = 0) {
+  if (node === null) return 'null';
+  if (node === undefined) return 'undefined';
+  const t = typeof node;
+  if (t !== 'object') return t;
+  if (depth >= maxDepth) return Array.isArray(node) ? `array(${node.length})` : 'object';
+  if (Array.isArray(node)) {
+    return {
+      _type: 'array',
+      _len: node.length,
+      _sample: node.length > 0 ? extractSchemaSample(node[0], maxDepth, depth + 1) : 'empty',
+    };
+  }
+  const out = {};
+  const keys = Object.keys(node).slice(0, 28);
+  for (const k of keys) {
+    out[k] = extractSchemaSample(node[k], maxDepth, depth + 1);
+  }
+  if (Object.keys(node).length > 28) {
+    out._moreKeys = Object.keys(node).length - 28;
+  }
+  return out;
+}
+
+function detectProductKind(rawName, rawType, endpointKind = 'generic') {
   const text = `${rawName || ''} ${rawType || ''}`.toLowerCase();
   if (/кредитн|credit\s*card|\bcc\b/.test(text)) {
     return { kind: 'credit', accountRole: 'ccAsset', defaultPrefix: 'Кредитная карта' };
   }
-  if (/накоп|копилк|saving/.test(text)) {
+  if (/накоп|копилк|saving|процент|копить|доход|управляй\s+проц|понятный\s+проц/.test(text)) {
     return { kind: 'savings', accountRole: 'savingAsset', defaultPrefix: 'Накопительный счёт' };
   }
-  if (/вклад|депозит|deposit/.test(text)) {
+  if (/вклад|депозит|deposit/.test(text) || endpointKind === 'deposits') {
     return { kind: 'deposit', accountRole: 'savingAsset', defaultPrefix: 'Вклад' };
   }
-  if (/текущ|расч[её]тн|сч[её]т|account|current/.test(text) && !/карт|card/.test(text)) {
+  if (
+    endpointKind === 'accounts' ||
+    (/текущ|расч[её]тн|сч[её]т|account|current/.test(text) && !/карт|card/.test(text))
+  ) {
     return { kind: 'current', accountRole: 'defaultAsset', defaultPrefix: 'Счёт ГПБ' };
   }
   return { kind: 'card', accountRole: 'defaultAsset', defaultPrefix: 'Карта ГПБ' };
 }
 
 function extractLast4(node) {
+  if (!node || typeof node !== 'object') return '';
   const candidates = [
     node.maskedNumber,
     node.cardNumber,
@@ -1088,22 +1219,26 @@ function extractLast4(node) {
     node.number,
     node.last4,
     node.lastDigits,
+    node.suffix,
+    node.shortNumber,
     node.title,
     node.name,
   ];
   for (const c of candidates) {
-    if (!c) continue;
-    const match = String(c).match(/(\d{4})\s*$/);
-    if (match) return match[1];
-    const starMatch = String(c).match(/(?:\*|•{2}|xx)\s*(\d{4})/i);
+    const str = pickText(c) || (typeof c === 'number' ? String(c) : '');
+    if (!str) continue;
+    const starMatch = str.match(/(?:\*|•+|x{2,})\s*(\d{4})\b/i);
     if (starMatch) return starMatch[1];
+    const match = str.match(/(\d{4})\s*$/);
+    if (match) return match[1];
   }
   return '';
 }
 
 function buildBankAccountId(rawId, kind, last4, bankName) {
-  if (rawId) {
-    return 'gpb-' + String(rawId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  const cleanId = pickText(rawId) || (typeof rawId === 'number' ? String(rawId) : '');
+  if (cleanId) {
+    return 'gpb-' + cleanId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
   }
   const hash = crypto
     .createHash('sha1')
@@ -1114,7 +1249,8 @@ function buildBankAccountId(rawId, kind, last4, bankName) {
 }
 
 function formatUniqueDisplayName(rawName, defaultPrefix, last4, currency, defaultCurrency) {
-  const base = String(rawName || defaultPrefix).replace(/\s+/g, ' ').trim();
+  const picked = pickText(rawName);
+  const base = (picked || defaultPrefix).replace(/\s+/g, ' ').trim();
   const hasLast4 = last4 && base.includes(last4);
   const withLast4 = last4 && !hasLast4 ? `${base} •• ${last4}` : base;
   const withCurr =
@@ -1124,8 +1260,46 @@ function formatUniqueDisplayName(rawName, defaultPrefix, last4, currency, defaul
   return withCurr.slice(0, 110);
 }
 
-function extractAccountsFromPayload(payload, accountsMap, config) {
+function parseNumericAmount(raw) {
+  if (raw === null || raw === undefined) return NaN;
+  if (typeof raw === 'number') return raw;
+  if (typeof raw === 'string') {
+    const cleaned = raw
+      .replace(/[\s\u00A0\u202F]/g, '')
+      .replace(/[\u2212\u2013\u2014]/g, '-')
+      .replace(',', '.')
+      .replace(/[^\d.\-]/g, '');
+    return cleaned ? Number(cleaned) : NaN;
+  }
+  if (typeof raw === 'object') {
+    const inner = raw.value ?? raw.amount ?? raw.sum ?? raw.money ?? raw.minor;
+    if (inner !== undefined) return parseNumericAmount(inner);
+  }
+  return NaN;
+}
+
+function extractCurrency(raw, fallback = 'RUB') {
+  const c =
+    pickText(raw?.currencyCode) ||
+    pickText(raw?.currency) ||
+    pickText(raw?.isoCode) ||
+    pickText(raw?.code) ||
+    pickText(fallback) ||
+    'RUB';
+  const upper = c.toUpperCase();
+  if (upper === 'RUR' || upper === '₽') return 'RUB';
+  return /^[A-Z]{3}$/.test(upper) ? upper : 'RUB';
+}
+
+export function extractAccountsFromPayload(payload, accountsMap, config, endpointKind = 'generic') {
+  if (endpointKind === 'ignore' || endpointKind === 'operations') return;
   const candidates = [];
+
+  const isClosedProduct = (node) => {
+    const statusText = `${pickText(node.status)} ${pickText(node.state)} ${pickText(node.cardStatus)}`.toLowerCase();
+    return /closed|blocked_forever|archived|закрыт|архив/.test(statusText);
+  };
+
   const walk = (node, depth = 0) => {
     if (!node || depth > 5) return;
     if (Array.isArray(node)) {
@@ -1134,36 +1308,64 @@ function extractAccountsFromPayload(payload, accountsMap, config) {
     }
     if (typeof node !== 'object') return;
 
-    const hasBal =
-      node.balance !== undefined ||
-      node.availableBalance !== undefined ||
-      node.rest !== undefined ||
-      node.ownFunds !== undefined;
-    const hasName = node.name || node.title || node.productName || node.alias || node.displayName;
-    const isTxLike = Boolean(node.operationDate || node.transDate || node.merchant);
+    const rawName =
+      pickText(node.alias) ||
+      pickText(node.displayName) ||
+      pickText(node.productName) ||
+      pickText(node.cardName) ||
+      pickText(node.accountName) ||
+      pickText(node.shortName) ||
+      pickText(node.title) ||
+      pickText(node.name);
 
-    if (hasBal && hasName && !isTxLike) {
-      candidates.push(node);
+    const balObj =
+      node.balance ??
+      node.availableBalance ??
+      node.accountBalance ??
+      node.ownFunds ??
+      node.rest ??
+      node.currentBalance;
+    const balanceVal = parseNumericAmount(balObj);
+    const hasBalance = Number.isFinite(balanceVal);
+    const last4 = extractLast4(node);
+    const rawId = node.extId || node.productId || node.accountId || node.cardId || node.id || '';
+    const hasRealProductId = Boolean(
+      node.extId || node.productId || node.accountNumber || node.maskedNumber || node.cardNumber || node.panMasked || last4
+    );
+    const isTxLike = Boolean(node.operationDate || node.transDate || node.merchant || node.operationId);
+
+    if (
+      rawName &&
+      isReadableName(rawName) &&
+      !isTxLike &&
+      (hasBalance || (['cards', 'accounts', 'deposits'].includes(endpointKind) && hasRealProductId && rawId))
+    ) {
+      if (!isClosedProduct(node)) {
+        candidates.push({ node, rawName, balObj, balanceVal, hasBalance, last4, rawId });
+      }
+      // Не спускаемся внутрь уже распознанного продукта, чтобы не цеплять вложенные тарифы/бонусы
+      return;
     }
-    for (const val of Object.values(node)) {
+
+    for (const [key, val] of Object.entries(node)) {
+      if (IGNORED_ACCOUNT_SUBKEYS_RE.test(key)) continue;
       if (val && typeof val === 'object') walk(val, depth + 1);
     }
   };
   walk(payload);
 
-  for (const item of candidates) {
-    const rawName = item.alias || item.displayName || item.productName || item.title || item.name;
-    const rawType = item.type || item.productType || item.kind || item.category || '';
-    const { kind, accountRole, defaultPrefix } = detectProductKind(rawName, rawType);
-    const last4 = extractLast4(item);
-    const balObj = item.balance ?? item.availableBalance ?? item.ownFunds ?? item.rest;
-    const balanceVal =
-      typeof balObj === 'object' && balObj !== null
-        ? Number(balObj.amount ?? balObj.value)
-        : Number(balObj);
-    const currency = String(
-      item.currency || (typeof balObj === 'object' ? balObj?.currency : '') || config.accountCurrency || 'RUB'
-    ).toUpperCase();
+  for (const { node, rawName, balObj, balanceVal, hasBalance, last4, rawId } of candidates) {
+    const rawType =
+      pickText(node.type) ||
+      pickText(node.productType) ||
+      pickText(node.kind) ||
+      pickText(node.category) ||
+      '';
+    const { kind, accountRole, defaultPrefix } = detectProductKind(rawName, rawType, endpointKind);
+    const currency = extractCurrency(
+      typeof balObj === 'object' && balObj ? balObj : node,
+      node.currency || config.accountCurrency || 'RUB'
+    );
 
     const bankName = formatUniqueDisplayName(
       rawName,
@@ -1172,8 +1374,9 @@ function extractAccountsFromPayload(payload, accountsMap, config) {
       currency,
       config.accountCurrency || 'RUB'
     );
-    const bankAccountId = buildBankAccountId(item.id || item.extId || item.productId, kind, last4, bankName);
+    if (!isReadableName(bankName)) continue;
 
+    const bankAccountId = buildBankAccountId(rawId, kind, last4, bankName);
     accountsMap.set(bankAccountId, {
       bankAccountId,
       bankName,
@@ -1181,7 +1384,7 @@ function extractAccountsFromPayload(payload, accountsMap, config) {
       last4,
       kind,
       currency,
-      balance: Number.isFinite(balanceVal) ? balanceVal : null,
+      balance: hasBalance ? balanceVal : null,
       accountRole,
       enabled: true,
     });
@@ -1189,7 +1392,7 @@ function extractAccountsFromPayload(payload, accountsMap, config) {
 }
 
 function matchAccountForOperation(node, accountsMap, config) {
-  const opAccId = node.accountId || node.productId || node.account?.id || node.cardId || '';
+  const opAccId = node.accountId || node.productId || node.account?.id || node.cardId || node.extProductId || '';
   if (opAccId) {
     const exactId = buildBankAccountId(opAccId, 'card', '', '');
     if (accountsMap.has(exactId)) {
@@ -1197,7 +1400,11 @@ function matchAccountForOperation(node, accountsMap, config) {
     }
   }
 
-  const last4 = extractLast4(node.account || node.card || node);
+  const last4 =
+    extractLast4(node.account) ||
+    extractLast4(node.card) ||
+    extractLast4(node.product) ||
+    extractLast4({ maskedNumber: node.cardMaskedNumber || node.accountMaskedNumber || node.panMasked || '' });
   if (last4) {
     for (const acc of accountsMap.values()) {
       if (acc.last4 && acc.last4 === last4) {
@@ -1206,18 +1413,23 @@ function matchAccountForOperation(node, accountsMap, config) {
     }
   }
 
-  const hintName = String(
-    node.accountName || node.productName || node.account?.name || node.cardName || ''
-  ).trim();
-  if (hintName) {
+  const hintName =
+    pickText(node.accountName) ||
+    pickText(node.productName) ||
+    pickText(node.account?.name) ||
+    pickText(node.account?.alias) ||
+    pickText(node.cardName) ||
+    pickText(node.card?.name) ||
+    '';
+  if (hintName && isReadableName(hintName)) {
     const lowerHint = hintName.toLowerCase();
     for (const acc of accountsMap.values()) {
       if (acc.bankName.toLowerCase().includes(lowerHint) || lowerHint.includes(acc.bankName.toLowerCase())) {
         return acc;
       }
     }
-    const { kind, accountRole, defaultPrefix } = detectProductKind(hintName, node.accountType || '');
-    const currency = String(node.currency || config.accountCurrency || 'RUB').toUpperCase();
+    const { kind, accountRole, defaultPrefix } = detectProductKind(hintName, pickText(node.accountType));
+    const currency = extractCurrency(node, config.accountCurrency || 'RUB');
     const bankName = formatUniqueDisplayName(
       hintName,
       defaultPrefix,
@@ -1242,6 +1454,8 @@ function matchAccountForOperation(node, accountsMap, config) {
   }
 
   const fallbackList = [...accountsMap.values()];
+  const preferredCard = fallbackList.find((a) => a.kind === 'card' && a.accountRole === 'defaultAsset');
+  if (preferredCard) return preferredCard;
   if (fallbackList.length > 0) return fallbackList[0];
 
   const fallbackAcc = {
@@ -1259,50 +1473,103 @@ function matchAccountForOperation(node, accountsMap, config) {
   return fallbackAcc;
 }
 
-function extractOperationsFromPayload(payload, outList, accountsMap, config) {
+export function extractOperationsFromPayload(payload, outList, accountsMap, config) {
   const seenLocal = new Set(outList.map((o) => o.rawKey).filter(Boolean));
+
   const walk = (node, depth = 0) => {
-    if (!node || depth > 6) return;
+    if (!node || depth > 7) return;
     if (Array.isArray(node)) {
       for (const item of node) walk(item, depth + 1);
       return;
     }
     if (typeof node !== 'object') return;
 
-    const hasAmount = node.amount !== undefined || node.operationAmount !== undefined;
-    const hasDate = node.date || node.operationDate || node.createdAt || node.transDate;
-    if (hasAmount && hasDate && (node.description || node.merchant || node.title || node.name)) {
-      const amountObj = node.operationAmount ?? node.amount;
-      let amount =
-        typeof amountObj === 'object' && amountObj !== null
-          ? Number(amountObj.value ?? amountObj.amount)
-          : Number(amountObj);
+    const amountCandidate =
+      node.operationAmount ??
+      node.accountAmount ??
+      node.transAmount ??
+      node.authAmount ??
+      node.billingAmount ??
+      node.amount ??
+      node.sum ??
+      node.money;
+    const rawDate =
+      node.operationDateTime ??
+      node.dateTime ??
+      node.operationDate ??
+      node.postingDate ??
+      node.transDate ??
+      node.createdDate ??
+      node.createdAt ??
+      node.authDate ??
+      node.date ??
+      node.timestamp;
+
+    const description =
+      pickText(node.description) ||
+      pickText(node.longName) ||
+      pickText(node.shortName) ||
+      pickText(node.operationName) ||
+      pickText(node.partnerName) ||
+      pickText(node.merchantName) ||
+      pickText(node.merchant?.name) ||
+      pickText(node.merchant) ||
+      pickText(node.counterpartyName) ||
+      pickText(node.counterparty?.name) ||
+      pickText(node.purpose) ||
+      pickText(node.title) ||
+      pickText(node.name) ||
+      pickText(node.category?.name) ||
+      pickText(node.category);
+
+    if (amountCandidate !== undefined && rawDate && description) {
+      let amount = parseNumericAmount(amountCandidate);
       if (!Number.isFinite(amount) || amount === 0) return;
 
-      const direction = String(node.direction || node.type || '').toLowerCase();
-      if (direction.includes('debit') || direction.includes('expense') || direction.includes('out')) {
+      const statusText = `${pickText(node.status)} ${pickText(node.state)} ${pickText(node.operationStatus)} ${pickText(node.statusName)} ${pickText(node.subtitle)}`.toLowerCase();
+      if (CANCELLED_STATUS_RE.test(statusText)) {
+        return;
+      }
+
+      const direction = `${pickText(node.direction)} ${pickText(node.operationType)} ${pickText(node.type)} ${pickText(node.sign)}`.toLowerCase();
+      if (/debit|expense|out|withdraw|списан|расход|покупк|^-/.test(direction)) {
         amount = -Math.abs(amount);
-      } else if (direction.includes('credit') || direction.includes('income') || direction.includes('in')) {
+      } else if (/credit|income|deposit|\bin\b|пополнен|зачислен|доход|^\+/.test(direction)) {
         amount = Math.abs(amount);
       }
 
-      const dateStr = normalizeIsoDate(hasDate);
-      const description = String(
-        node.description || node.merchant?.name || node.merchant || node.title || node.name
-      ).trim();
+      const dateStr = normalizeIsoDate(rawDate);
       const matchedAcc = matchAccountForOperation(node, accountsMap, config);
-
-      const cpAccRaw = node.counterpartyAccountId || node.recipientAccountId || node.targetProductId || '';
-      const cpLast4 =
-        extractLast4({ maskedNumber: node.recipientMaskedNumber || node.toAccount || node.fromAccount || '' }) ||
-        '';
-
-      const rawKey = String(
-        node.id || node.operationId || `${dateStr}|${amount}|${description}|${matchedAcc.bankAccountId}`
+      const currency = extractCurrency(
+        typeof amountCandidate === 'object' && amountCandidate ? amountCandidate : node,
+        node.currency || matchedAcc.currency || config.accountCurrency || 'RUB'
       );
+
+      const cpAccRaw =
+        node.counterpartyAccountId || node.recipientAccountId || node.targetProductId || node.toAccountId || '';
+      const cpLast4 = extractLast4({
+        maskedNumber:
+          pickText(node.recipientMaskedNumber) ||
+          pickText(node.toAccount) ||
+          pickText(node.fromAccount) ||
+          pickText(node.targetMaskedNumber) ||
+          '',
+      });
+
+      const opId = pickText(node.id) || pickText(node.operationId) || pickText(node.extId) || '';
+      const rawKey = opId || `${dateStr}|${amount}|${description}|${matchedAcc.bankAccountId}`;
 
       if (!seenLocal.has(rawKey)) {
         seenLocal.add(rawKey);
+        const payee = (
+          pickText(node.merchant?.name) ||
+          pickText(node.merchantName) ||
+          pickText(node.partnerName) ||
+          pickText(node.counterpartyName) ||
+          pickText(node.counterparty) ||
+          description
+        ).slice(0, 140);
+
         outList.push({
           rawKey,
           source: 'gazprombank',
@@ -1313,10 +1580,11 @@ function extractOperationsFromPayload(payload, outList, accountsMap, config) {
           counterpartyLast4: cpLast4,
           date: dateStr,
           amount,
-          currency: amountObj?.currency || node.currency || matchedAcc.currency || config.accountCurrency || 'RUB',
-          description,
-          payee: String(node.merchant?.name || node.counterparty || description).slice(0, 140),
-          bankOperationId: node.id || node.operationId || '',
+          currency,
+          description: description.slice(0, 220),
+          payee,
+          category: pickText(node.category?.name) || pickText(node.category) || '',
+          bankOperationId: opId,
         });
       }
       return;
@@ -1347,13 +1615,15 @@ async function scrapeProductsDomFallback(page, accountsMap, config) {
     .catch(() => []);
 
   for (const text of domProducts) {
-    const balMatch = text.match(/([+\-−]?\s?\d[\d\s\u00A0]*[,.]?\d{0,2})\s*(₽|USD|EUR|CNY)/i);
+    const balMatch = text.match(/([+\-−–]?\s?\d[\d\s\u00A0\u202F]*[,.]?\d{0,2})\s*(₽|USD|EUR|CNY)/i);
     if (!balMatch) continue;
-    const balance = Number(balMatch[1].replace(/[\s\u00A0]/g, '').replace('−', '-').replace(',', '.'));
+    const balance = parseNumericAmount(balMatch[1]);
+    if (!Number.isFinite(balance)) continue;
     const currency = balMatch[2] === '₽' ? 'RUB' : balMatch[2].toUpperCase();
     const cleanedName = text.replace(balMatch[0], '').trim().slice(0, 80);
+    if (!isReadableName(cleanedName)) continue;
     const { kind, accountRole, defaultPrefix } = detectProductKind(cleanedName, '');
-    const last4 = cleanedName.match(/(?:\*|•{2}|xx)?\s*(\d{4})\b/i)?.[1] || '';
+    const last4 = cleanedName.match(/(?:\*|•+|xx)?\s*(\d{4})\b/i)?.[1] || '';
     const bankName = formatUniqueDisplayName(cleanedName, defaultPrefix, last4, currency, config.accountCurrency || 'RUB');
     const bankAccountId = buildBankAccountId('', kind, last4, bankName);
 
@@ -1365,7 +1635,7 @@ async function scrapeProductsDomFallback(page, accountsMap, config) {
         last4,
         kind,
         currency,
-        balance: Number.isFinite(balance) ? balance : null,
+        balance,
         accountRole,
         enabled: true,
       });
@@ -1373,55 +1643,271 @@ async function scrapeProductsDomFallback(page, accountsMap, config) {
   }
 }
 
+const RU_MONTHS = {
+  янв: 0,
+  фев: 1,
+  мар: 2,
+  апр: 3,
+  мая: 4,
+  май: 4,
+  июн: 5,
+  июл: 6,
+  авг: 7,
+  сен: 8,
+  окт: 9,
+  ноя: 10,
+  дек: 11,
+};
+
+export function parseRussianDayLabel(label, timeStr = '12:00', now = new Date()) {
+  const clean = String(label || '').toLowerCase().trim();
+  const [hh, mm] = /^\d{2}:\d{2}$/.test(timeStr) ? timeStr.split(':').map(Number) : [12, 0];
+
+  // Вычисляем текущую дату в Europe/Moscow (+03:00)
+  const mskNowMs = now.getTime() + 3 * 3600_000;
+  const mskNow = new Date(mskNowMs);
+  let year = mskNow.getUTCFullYear();
+  let month = mskNow.getUTCMonth();
+  let day = mskNow.getUTCDate();
+
+  if (clean.startsWith('сегодня')) {
+    // keep today
+  } else if (clean.startsWith('вчера')) {
+    const yDate = new Date(Date.UTC(year, month, day - 1));
+    year = yDate.getUTCFullYear();
+    month = yDate.getUTCMonth();
+    day = yDate.getUTCDate();
+  } else {
+    const m = clean.match(/^(\d{1,2})\s+([а-яё]{3,})(?:\s+(\d{4}))?/i);
+    if (m) {
+      const parsedDay = Number(m[1]);
+      const monthKey = m[2].slice(0, 3);
+      if (monthKey in RU_MONTHS && parsedDay >= 1 && parsedDay <= 31) {
+        month = RU_MONTHS[monthKey];
+        day = parsedDay;
+        if (m[3]) {
+          year = Number(m[3]);
+        } else if (month > mskNow.getUTCMonth() || (month === mskNow.getUTCMonth() && day > mskNow.getUTCDate() + 1)) {
+          year -= 1;
+        }
+      }
+    }
+  }
+
+  const pad = (n) => String(n).padStart(2, '0');
+  const isoLocal = `${year}-${pad(month + 1)}-${pad(day)}T${pad(hh)}:${pad(mm)}:00+03:00`;
+  const parsed = new Date(isoLocal);
+  return Number.isNaN(parsed.getTime()) ? now.toISOString() : parsed.toISOString();
+}
+
+export function filterOperationsByLookback(operations, lookbackDays = 14, now = new Date()) {
+  const days = Math.max(1, Math.min(365, Number(lookbackDays) || 14));
+  const mskNow = new Date(now.getTime() + 3 * 3600_000);
+  const toDay = mskNow.toISOString().slice(0, 10);
+  const fromDate = new Date(mskNow.getTime() - (days - 1) * 86400_000);
+  const fromDay = fromDate.toISOString().slice(0, 10);
+  // Запас +1 день вперёд на случай UTC/MSK границы
+  const upperDay = new Date(mskNow.getTime() + 86400_000).toISOString().slice(0, 10);
+
+  const kept = [];
+  let filteredOut = 0;
+
+  for (const op of operations || []) {
+    const opDay = String(op.date || '').slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(opDay) && (opDay < fromDay || opDay > upperDay)) {
+      filteredOut += 1;
+      continue;
+    }
+    kept.push(op);
+  }
+
+  return {
+    operations: kept,
+    from: fromDay,
+    to: toDay,
+    filteredOut,
+  };
+}
+
 async function scrapeDomFallback(page, accountsMap, config) {
   const rows = await page
     .evaluate(() => {
-      const items = [];
-      const nodes = document.querySelectorAll(
-        '[data-testid*="operation"], [class*="operation-item"], [class*="transaction"]'
-      );
-      for (const el of nodes) {
-        const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
-        if (text && /[0-9]+[,.]?[0-9]*\s*₽/.test(text)) {
-          items.push(text.slice(0, 260));
+      const dayHdrRe =
+        /^(сегодня|вчера|\d{1,2}\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+\d{4})?(?:,\s*[а-яё]{2})?)$/i;
+
+      // Собираем все заголовки дней в порядке следования в DOM
+      const headers = [];
+      const hdrCandidates = document.querySelectorAll('span, h2, h3, h4, p, div');
+      for (const el of hdrCandidates) {
+        if (el.children.length > 0) continue;
+        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.length <= 36 && dayHdrRe.test(txt)) {
+          headers.push({ el, text: txt });
         }
       }
-      return items.slice(0, 80);
+
+      const cells = [...document.querySelectorAll('[data-testid="historyCell"]')];
+      const extracted = [];
+
+      for (const cell of cells) {
+        // Ищем ближайший предшествующий заголовок дня
+        let dayLabel = '';
+        for (const h of headers) {
+          const pos = h.el.compareDocumentPosition(cell);
+          if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+            dayLabel = h.text;
+          }
+        }
+
+        const wrapper = cell.closest('[data-testid="swipe-cell-wrapper"]') || cell.parentElement;
+        let timeText = '';
+        if (wrapper) {
+          for (const d of wrapper.querySelectorAll('div, span')) {
+            if (d.children.length > 0) continue;
+            const t = (d.textContent || '').trim();
+            if (/^\d{2}:\d{2}$/.test(t)) {
+              timeText = t;
+              break;
+            }
+          }
+        }
+
+        const titleEl = cell.querySelector('p[title]');
+        const title = (
+          titleEl?.getAttribute('title') ||
+          titleEl?.textContent ||
+          ''
+        )
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        const dirEl = cell.querySelector('p[direction]');
+        const direction = dirEl?.getAttribute('direction') || '';
+        const amountText = (dirEl?.textContent || '').replace(/\s+/g, ' ').trim();
+
+        const pTexts = [...cell.querySelectorAll('p')]
+          .map((p) => (p.textContent || '').replace(/\s+/g, ' ').trim())
+          .filter(Boolean);
+
+        const rawText = (cell.textContent || '').replace(/\s+/g, ' ').trim();
+        const isPending = Boolean(cell.querySelector('[data-testid="cell-wait-icon"]'));
+
+        extracted.push({
+          dayLabel,
+          timeText,
+          title,
+          direction,
+          amountText,
+          pTexts: pTexts.slice(0, 8),
+          isPending,
+          rawText: rawText.slice(0, 260),
+        });
+      }
+
+      // Если historyCell не найден — резервный поиск старыми селекторами
+      if (extracted.length === 0) {
+        const legacyNodes = document.querySelectorAll(
+          '[data-testid*="operation"], [class*="operation-item"], [class*="transaction"]'
+        );
+        for (const el of legacyNodes) {
+          const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (text && /[0-9]+[,.]?[0-9]*\s*₽/.test(text)) {
+            extracted.push({
+              dayLabel: '',
+              timeText: '',
+              title: '',
+              direction: '',
+              amountText: '',
+              pTexts: [],
+              isPending: false,
+              rawText: text.slice(0, 260),
+            });
+          }
+        }
+      }
+
+      return extracted.slice(0, 200);
     })
     .catch(() => []);
 
   const parsed = [];
-  const defaultAcc = [...accountsMap.values()][0] || {
-    bankAccountId: 'gpb-primary',
-    bankName: 'ГПБ Основной счёт',
-    last4: '',
-  };
+  const seenKeys = new Set();
+  const accountsList = [...accountsMap.values()];
+  const defaultAcc =
+    accountsList.find((a) => a.kind === 'card' && a.accountRole === 'defaultAsset') ||
+    accountsList[0] || {
+      bankAccountId: 'gpb-primary',
+      bankName: 'ГПБ Основной счёт',
+      last4: '',
+      currency: config.accountCurrency || 'RUB',
+    };
 
-  for (const row of rows) {
-    const match = row.match(/([+\-−]?\s?\d[\d\s\u00A0]*[,.]?\d{0,2})\s*₽/);
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    const combinedText = `${row.title} ${(row.pTexts || []).join(' ')} ${row.rawText}`;
+
+    // Пропускаем отменённые/отклонённые операции
+    if (/операция\s+отменена|отменено|отклонено/i.test(combinedText)) {
+      continue;
+    }
+
+    const amtSource = row.amountText || row.rawText;
+    const match = amtSource.match(/([+\-−–]?\s?\d[\d\s\u00A0\u202F]*[,.]?\d{0,2})\s*(₽|RUB|USD|EUR|CNY)/i);
     if (!match) continue;
-    const cleanedNum = match[1].replace(/[\s\u00A0]/g, '').replace('−', '-').replace(',', '.');
-    const amount = Number(cleanedNum);
+
+    let amount = parseNumericAmount(match[1]);
     if (!Number.isFinite(amount) || amount === 0) continue;
 
+    if (row.direction === 'debit') {
+      amount = -Math.abs(amount);
+    } else if (row.direction === 'credit') {
+      amount = Math.abs(amount);
+    }
+
+    const currency = match[2] === '₽' ? 'RUB' : match[2].toUpperCase();
+
+    // Подзаголовок / категория (отфильтровываем заголовок, сумму и бонусы вроде "+42 Б")
+    const subtitleParts = (row.pTexts || []).filter((p) => {
+      if (row.title && p === row.title) return false;
+      if (row.amountText && p.includes(row.amountText)) return false;
+      if (/^[+\-−–]?\s?\d[\d\s\u00A0\u202F]*[,.]?\d{0,2}\s*(₽|Б)$/i.test(p)) return false;
+      if (/^additional$/i.test(p)) return false;
+      return true;
+    });
+    const category = subtitleParts.find((p) => p.length <= 60) || '';
+    const description = (
+      row.title ||
+      row.rawText.replace(match[0], '').replace(/\s+/g, ' ').trim().slice(0, 180) ||
+      'Операция ГПБ (DOM)'
+    ).slice(0, 220);
+
+    const dateIso = parseRussianDayLabel(row.dayLabel, row.timeText);
+
     let targetAcc = defaultAcc;
-    for (const acc of accountsMap.values()) {
-      if (acc.last4 && row.includes(acc.last4)) {
+    for (const acc of accountsList) {
+      if (acc.last4 && combinedText.includes(acc.last4)) {
         targetAcc = acc;
         break;
       }
     }
 
+    const rawKey = `dom|${dateIso}|${amount.toFixed(2)}|${description.toLowerCase()}|${row.timeText}|${i}`;
+    if (seenKeys.has(rawKey)) continue;
+    seenKeys.add(rawKey);
+
     parsed.push({
+      rawKey,
       source: 'gazprombank',
       bankAccountId: targetAcc.bankAccountId,
       account: targetAcc.bankName,
       accountLast4: targetAcc.last4 || '',
-      date: new Date().toISOString().slice(0, 10),
+      date: dateIso,
       amount,
-      currency: config.accountCurrency || 'RUB',
-      description: row.replace(match[0], '').trim().slice(0, 180) || 'Операция ГПБ (DOM)',
-      payee: '',
+      currency: currency || config.accountCurrency || 'RUB',
+      description,
+      payee: description.slice(0, 140),
+      category,
+      isPending: Boolean(row.isPending),
       bankOperationId: '',
     });
   }
@@ -1429,6 +1915,11 @@ async function scrapeDomFallback(page, accountsMap, config) {
 }
 
 function normalizeIsoDate(input) {
+  if (typeof input === 'number') {
+    const ms = input < 1e12 ? input * 1000 : input;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
   const d = new Date(input);
   if (!Number.isNaN(d.getTime())) {
     return d.toISOString();
