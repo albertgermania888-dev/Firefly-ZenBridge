@@ -132,10 +132,15 @@ async function main() {
 
   logger.info('boot', `Планировщик активен (${config.cronSchedule}), источник: Газпромбанк`);
 
+  const keepAliveTimer = setInterval(() => {
+    void syncEngine.keepAlive().catch(() => {});
+  }, 20 * 60_000);
+
   const shutdown = async (signal) => {
     logger.info('boot', `Получен ${signal}, сохранение сессии и корректная остановка...`);
     task.stop();
     clearInterval(hbTimer);
+    clearInterval(keepAliveTimer);
     otpQueue.cancel('Остановка сервиса');
     await syncEngine.shutdown().catch(() => {});
     webServer.close(() => process.exit(0));

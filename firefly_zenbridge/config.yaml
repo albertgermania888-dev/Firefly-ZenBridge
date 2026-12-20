@@ -1,5 +1,5 @@
 name: Firefly ZenBridge
-version: "2.4.0"
+version: "2.5.0"
 slug: firefly_zenbridge
 description: >-
   Полностью автономный локальный мост между всеми картами и счетами Газпромбанка

@@ -10,6 +10,7 @@ import {
   clearGpbSession,
   closeWarmGpbSession,
   getGpbSessionInfo,
+  keepWarmGpbSessionAlive,
   runGpbPlaywright,
 } from './parsers/gpb-playwright.js';
 
@@ -41,6 +42,9 @@ export class SyncEngine {
     this.otpQueue = otpQueue;
     this.running = false;
     this.lastRunMode = null;
+    this.lastOperationsPreview = [];
+    this.lastOperationsDateWindow = null;
+    this.lastOperationsUpdatedAt = null;
   }
 
   loadState() {
@@ -82,12 +86,41 @@ export class SyncEngine {
     return getGpbSessionInfo(this.config);
   }
 
+  getOperationsPreview() {
+    return {
+      count: this.lastOperationsPreview.length,
+      updatedAt: this.lastOperationsUpdatedAt,
+      dateWindow: this.lastOperationsDateWindow,
+      operations: this.lastOperationsPreview,
+    };
+  }
+
+  async keepAlive() {
+    if (this.running) return { ok: false, reason: 'busy' };
+    const state = this.loadState();
+    if (state.gpbSessionExpired) return { ok: false, reason: 'already_expired' };
+    const res = await keepWarmGpbSessionAlive(this.config, this.logger);
+    if (res?.expired) {
+      state.gpbSessionExpired = true;
+      state.sources.gazprombank = {
+        ...(state.sources.gazprombank || {}),
+        lastKeepAliveErrorAt: new Date().toISOString(),
+        error: 'Банк завершил веб-сессию. Автозапуск приостановлен — выполните вход вручную.',
+      };
+      this.saveState(state);
+    }
+    return res;
+  }
+
   async shutdown() {
     await closeWarmGpbSession(this.config, this.logger, true);
   }
 
   async resetGpb() {
     await clearGpbSession(this.config, this.logger);
+    this.lastOperationsPreview = [];
+    this.lastOperationsDateWindow = null;
+    this.lastOperationsUpdatedAt = null;
     const state = this.loadState();
     state.gpbConnected = false;
     state.gpbSessionExpired = false;
@@ -179,6 +212,29 @@ export class SyncEngine {
         ownedAccounts: ownedAccountNames,
         accountAliases,
       });
+
+      // Держим компактный предпросмотр операций строго в оперативной памяти (не на диске!)
+      if (normalized.operations.length > 0 || fetchedAccounts.length > 0) {
+        this.lastOperationsPreview = [...normalized.operations]
+          .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+          .slice(0, 50)
+          .map((op) => ({
+            date: op.date,
+            description: String(op.description || '').slice(0, 140),
+            amount: Number(op.amount) || 0,
+            currency: op.currency || this.config.accountCurrency || 'RUB',
+            account:
+              op.type === 'transfer'
+                ? `${op.sourceAccount} → ${op.destinationAccount}`
+                : op.type === 'deposit'
+                ? op.destinationAccount
+                : op.sourceAccount,
+            type: op.type,
+            category: String(op.category || '').slice(0, 60),
+          }));
+        this.lastOperationsDateWindow = result.dateWindow || null;
+        this.lastOperationsUpdatedAt = new Date().toISOString();
+      }
 
       let created = 0;
       let skippedDuplicates = 0;

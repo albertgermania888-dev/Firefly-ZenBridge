@@ -121,6 +121,16 @@ export function renderAddonWebUi() {
       display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
       background: #f1f5f9; color: #475569; font-variant-numeric: tabular-nums;
     }
+    .op-type {
+      display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 6px;
+      border-radius: 5px; background: #f1f5f9; color: #334155;
+    }
+    .op-type.deposit { background: #ecfdf5; color: #047857; }
+    .op-type.withdrawal { background: #fef2f2; color: #b91c1c; }
+    .op-type.transfer { background: #eff6ff; color: #1d4ed8; }
+    .op-amt { font-weight: 600; white-space: nowrap; text-align: right; }
+    .op-amt.pos { color: #047857; }
+    .op-amt.neg { color: #0f172a; }
     .logs {
       margin-top: 16px; background: #0f172a; color: #e2e8f0; border-radius: 10px;
       padding: 12px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -333,10 +343,10 @@ export function renderAddonWebUi() {
             <thead>
               <tr>
                 <th style="width:46px;">Вкл</th>
-                <th>Карта в банке</th>
-                <th>Название в Firefly III</th>
-                <th style="width:185px;">Тип в Firefly III</th>
-                <th style="width:130px;">Баланс</th>
+                <th style="min-width:165px;">Карта в банке</th>
+                <th style="min-width:195px;">Название в Firefly III</th>
+                <th style="min-width:175px;">Тип в Firefly III</th>
+                <th style="min-width:130px;">Баланс</th>
                 <th style="width:52px;"></th>
               </tr>
             </thead>
@@ -356,14 +366,42 @@ export function renderAddonWebUi() {
             <thead>
               <tr>
                 <th style="width:46px;">Вкл</th>
-                <th>Счёт / вклад в банке</th>
-                <th>Название в Firefly III</th>
-                <th style="width:185px;">Тип в Firefly III</th>
-                <th style="width:130px;">Баланс</th>
+                <th style="min-width:165px;">Счёт / вклад в банке</th>
+                <th style="min-width:195px;">Название в Firefly III</th>
+                <th style="min-width:175px;">Тип в Firefly III</th>
+                <th style="min-width:130px;">Баланс</th>
                 <th style="width:52px;"></th>
               </tr>
             </thead>
             <tbody id="accounts-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="ops-preview-section" class="group-block">
+        <div class="group-head">
+          <h3>Найденные операции (предпросмотр в памяти)</h3>
+          <span id="ops-preview-count" class="count-tag">0</span>
+        </div>
+        <p class="hint" id="ops-preview-hint" style="margin-bottom:8px;">
+          Показаны последние операции из оперативной памяти (на диск не сохраняются). В Firefly III они записываются после нажатия «Сохранить счета» и «Синхронизировать ГПБ» (при включённой опции автосоздания счетов, если их ещё нет в Firefly III).
+        </p>
+        <div id="ops-preview-empty" class="empty-acc">
+          Операции ещё не загружены в этом запуске аддона. Нажмите «Подключить / Проверить вход» или «Синхронизировать ГПБ».
+        </div>
+        <div id="ops-preview-wrap" class="table-wrap" style="display:none;max-height:360px;">
+          <table>
+            <thead>
+              <tr>
+                <th style="min-width:110px;">Дата</th>
+                <th style="min-width:180px;">Описание</th>
+                <th style="min-width:105px;">Тип</th>
+                <th style="min-width:140px;">Счёт / перевод</th>
+                <th style="min-width:120px;">Категория</th>
+                <th style="min-width:115px;text-align:right;">Сумма</th>
+              </tr>
+            </thead>
+            <tbody id="ops-preview-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -554,6 +592,7 @@ export function renderAddonWebUi() {
       inpFf.type = 'text';
       inpFf.value = acc.fireflyName || acc.bankName || '';
       inpFf.style.marginTop = '0';
+      inpFf.style.minWidth = '175px';
       inpFf.oninput = () => { accountsState[idx].fireflyName = inpFf.value; };
       tdFf.appendChild(inpFf);
 
@@ -689,12 +728,96 @@ export function renderAddonWebUi() {
           parts.push('Сессия сохранена в gpb-session.enc (' + formatShortTime(info.savedAt) + ')');
           parts.push('cookies: ' + (info.cookiesCount || 0) + ', local: ' + (info.localStorageKeys || 0) + ', session: ' + (info.sessionStorageKeys || 0));
         }
-        parts.push('браузер в памяти: ' + (info.warmBrowserAlive ? 'активен' : 'выгружен'));
+        parts.push('браузер в памяти: ' + (info.warmBrowserAlive ? 'активен (keep-alive раз в 20 мин)' : 'выгружен'));
+        if (info.lastKeepAliveAt) {
+          parts.push('продление: ' + formatShortTime(info.lastKeepAliveAt));
+        }
         bar.textContent = parts.join(' · ');
         return;
       }
       bar.className = 'session-bar';
-      bar.textContent = 'Сохранённой сессии пока нет. После первого входа cookies, localStorage и sessionStorage сохраняются в зашифрованный gpb-session.enc и переживают обновление аддона.';
+      bar.textContent = 'Сохранённой сессии пока нет. После первого входа cookies, localStorage и sessionStorage сохраняются в зашифрованный gpb-session.enc и переживают обновление аддона. Пока браузер активен, выполняется мягкое продление раз в 20 мин.';
+    };
+
+    const OP_TYPE_LABEL = {
+      withdrawal: 'Расход',
+      deposit: 'Доход',
+      transfer: 'Перевод',
+    };
+
+    const loadOperationsPreview = async () => {
+      try {
+        const data = await req('/api/operations/preview');
+        const ops = Array.isArray(data.operations) ? data.operations : [];
+        const countEl = document.getElementById('ops-preview-count');
+        const emptyEl = document.getElementById('ops-preview-empty');
+        const wrapEl = document.getElementById('ops-preview-wrap');
+        const tbody = document.getElementById('ops-preview-tbody');
+        const hintEl = document.getElementById('ops-preview-hint');
+        if (!tbody || !countEl) return;
+
+        countEl.textContent = String(ops.length);
+        tbody.innerHTML = '';
+
+        if (data.dateWindow && data.dateWindow.from && data.dateWindow.to && hintEl) {
+          hintEl.textContent =
+            'Окно выборки: ' + data.dateWindow.from + ' — ' + data.dateWindow.to +
+            ' (показано до 50 операций, хранятся только в оперативной памяти). В Firefly III записываются после «Сохранить счета» и «Синхронизировать ГПБ».';
+        }
+
+        if (!ops.length) {
+          emptyEl.style.display = 'block';
+          wrapEl.style.display = 'none';
+          return;
+        }
+
+        emptyEl.style.display = 'none';
+        wrapEl.style.display = 'block';
+
+        ops.forEach((op) => {
+          const tr = document.createElement('tr');
+
+          const tdDate = document.createElement('td');
+          tdDate.className = 'mono';
+          tdDate.textContent = formatShortTime(op.date);
+
+          const tdDesc = document.createElement('td');
+          tdDesc.textContent = op.description || '—';
+
+          const tdType = document.createElement('td');
+          const badge = document.createElement('span');
+          const t = op.type || 'withdrawal';
+          badge.className = 'op-type ' + t;
+          badge.textContent = OP_TYPE_LABEL[t] || t;
+          tdType.appendChild(badge);
+
+          const tdAcc = document.createElement('td');
+          tdAcc.textContent = op.account || '—';
+
+          const tdCat = document.createElement('td');
+          tdCat.textContent = op.category || '—';
+
+          const tdAmt = document.createElement('td');
+          const val = Number(op.amount) || 0;
+          const isNeg = t === 'withdrawal';
+          const isPos = t === 'deposit';
+          tdAmt.className = 'mono op-amt ' + (isPos ? 'pos' : (isNeg ? 'neg' : ''));
+          const prefix = isPos ? '+' : (isNeg ? '−' : '');
+          tdAmt.textContent =
+            prefix + Math.abs(val).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) +
+            ' ' + (op.currency || 'RUB');
+
+          tr.appendChild(tdDate);
+          tr.appendChild(tdDesc);
+          tr.appendChild(tdType);
+          tr.appendChild(tdAcc);
+          tr.appendChild(tdCat);
+          tr.appendChild(tdAmt);
+          tbody.appendChild(tr);
+        });
+      } catch {
+        // ignore transient refresh errors
+      }
     };
 
     const loadStatus = async () => {
@@ -765,6 +888,7 @@ export function renderAddonWebUi() {
         lastRunningState = Boolean(s.running);
         if (justFinished) {
           loadAccounts().catch(() => {});
+          loadOperationsPreview().catch(() => {});
           loadDebugSummary();
         }
       } catch (e) {
@@ -887,6 +1011,7 @@ export function renderAddonWebUi() {
     document.getElementById('btn-refresh').onclick = () => {
       loadStatus();
       loadAccounts().catch(() => {});
+      loadOperationsPreview().catch(() => {});
       loadDebugSummary();
       loadLogs();
     };
@@ -962,6 +1087,7 @@ export function renderAddonWebUi() {
         await req('/api/gpb/reset-session', 'POST');
         showMsg('Сессия, зашифрованный снимок gpb-session.enc, профиль браузера и скриншоты удалены.');
         loadStatus();
+        loadOperationsPreview().catch(() => {});
         loadDebugSummary();
         loadLogs();
       } catch (e) { showMsg(e.message, true); }
@@ -1036,6 +1162,7 @@ export function renderAddonWebUi() {
 
     loadConfig().catch(() => {});
     loadAccounts().catch(() => {});
+    loadOperationsPreview().catch(() => {});
     loadStatus();
     loadDebugSummary();
     loadLogs();

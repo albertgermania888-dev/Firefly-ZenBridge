@@ -98,6 +98,7 @@ const warmGpb = {
   userAgentUsed: '',
   browserVersion: '',
   savedAt: null,
+  lastKeepAliveAt: null,
 };
 
 function getSessionFilePath(config) {
@@ -213,6 +214,7 @@ export function getGpbSessionInfo(config) {
   return {
     hasSavedSession: hasEncryptedFile,
     savedAt: meta?.savedAt || warmGpb.savedAt || null,
+    lastKeepAliveAt: warmGpb.lastKeepAliveAt || null,
     cookiesCount: meta?.cookiesCount || 0,
     localStorageKeys: meta?.localStorageKeys || 0,
     sessionStorageKeys: meta?.sessionStorageKeys || 0,
@@ -315,6 +317,72 @@ export async function closeWarmGpbSession(config, logger, saveBeforeClose = true
     warmGpb.context = null;
     warmGpb.page = null;
     warmGpb.profileDir = '';
+    warmGpb.lastKeepAliveAt = null;
+  }
+}
+
+export async function keepWarmGpbSessionAlive(config, logger) {
+  if (!warmGpb.context || !warmGpb.page || warmGpb.page.isClosed()) {
+    return { ok: false, reason: 'no_warm_browser' };
+  }
+  const page = warmGpb.page;
+  let sawAuthError = false;
+  let onRes = null;
+  try {
+    const curUrl = page.url() || '';
+    if (/\/login|\/auth/i.test(curUrl)) {
+      return { ok: false, expired: true, reason: 'on_login_url' };
+    }
+    onRes = (res) => {
+      try {
+        const u = res.url();
+        if (
+          /omni\.online\.gpb\.ru\/omni-oks-information/i.test(u) &&
+          [401, 403].includes(res.status())
+        ) {
+          sawAuthError = true;
+        }
+      } catch {
+        // ignore
+      }
+    };
+    page.on('response', onRes);
+    await page.goto('https://ib.online.gpb.ru/', {
+      waitUntil: 'domcontentloaded',
+      timeout: 30000,
+    });
+    await page.waitForTimeout(3000);
+    const screen = await detectAuthScreen(page);
+    if (
+      sawAuthError ||
+      screen.isLoginUrl ||
+      [
+        'phone',
+        'otp',
+        'password',
+        'access_code',
+        'access_code_create',
+        'access_code_repeat',
+        'card',
+      ].includes(screen.kind)
+    ) {
+      logger?.warn(
+        'gpb',
+        `Продление сессии: банк завершил сессию (${sawAuthError ? 'HTTP 401/403' : screen.kind})`
+      );
+      return { ok: false, expired: true, reason: sawAuthError ? 'http_auth_error' : screen.kind };
+    }
+    await captureAndPersistSession(warmGpb.context, page, config, logger);
+    warmGpb.lastKeepAliveAt = new Date().toISOString();
+    logger?.debug('gpb', 'Тёплая сессия ГПБ успешно поддержана и обновлена');
+    return { ok: true, savedAt: warmGpb.lastKeepAliveAt };
+  } catch (err) {
+    logger?.warn('gpb', `Не удалось выполнить мягкий keep-alive ГПБ: ${err.message}`);
+    return { ok: false, reason: 'error', error: err.message };
+  } finally {
+    if (onRes && page && !page.isClosed()) {
+      page.off('response', onRes);
+    }
   }
 }
 
@@ -567,10 +635,14 @@ export async function runGpbPlaywright({
     cardsActive: 0,
     cardsSkippedInactive: 0,
     cardsSkippedExpired: 0,
+    cardsKeptStates: [],
+    cardsSkippedStates: [],
     accountsSeen: 0,
     accountsActive: 0,
     depositsSeen: 0,
     depositsActive: 0,
+    depositsKeptStates: [],
+    depositsSkippedStates: [],
     skippedInactiveOther: 0,
   };
   const rawOperations = [];
@@ -1470,6 +1542,7 @@ export async function clearGpbSession(config, logger) {
     // ignore
   }
   warmGpb.savedAt = null;
+  warmGpb.lastKeepAliveAt = null;
   logger.info('gpb', 'Сессия, зашифрованный снимок, профиль Chromium и отладочные файлы удалены');
 }
 
@@ -1496,11 +1569,17 @@ export function pickText(val) {
       'displayName',
       'shortName',
       'longName',
+      'client',
+      'short',
+      'fullName',
+      'categoryName',
+      'titleRu',
       'name',
       'title',
       'label',
       'ru',
       'alias',
+      'info',
     ];
     for (const k of keys) {
       if (typeof val[k] === 'string') {
@@ -1580,6 +1659,8 @@ function detectProductKind(rawName, rawType, endpointKind = 'generic') {
 function extractLast4(node) {
   if (!node || typeof node !== 'object') return '';
   const candidates = [
+    node.maskNum,
+    node.virtualNum,
     node.maskedNumber,
     node.maskedPan,
     node.numberMasked,
@@ -1588,6 +1669,8 @@ function extractLast4(node) {
     node.accountMask,
     node.cardNumber,
     node.accountNumber,
+    node.detail?.accNum,
+    node.contractNumber,
     node.number,
     node.last4,
     node.lastDigits,
@@ -1668,6 +1751,10 @@ export function isCardExpired(node, now = new Date()) {
   if (!node || typeof node !== 'object') return false;
   if (node.isExpired === true || node.expired === true) return true;
   const raw =
+    node.private?.expDate ||
+    node.private?.expireDate ||
+    node.private?.expiryDate ||
+    node.private?.validThru ||
     node.expDate ||
     node.expireDate ||
     node.expiryDate ||
@@ -1712,11 +1799,23 @@ export function isCardExpired(node, now = new Date()) {
   return false;
 }
 
+function readStatusPair(val) {
+  if (!val) return '';
+  if (typeof val === 'string') return val;
+  if (typeof val === 'object' && !Array.isArray(val)) {
+    return [val.code, val.name, val.value, val.text, val.title]
+      .filter((x) => typeof x === 'string' && x.trim())
+      .join(' ');
+  }
+  return pickText(val);
+}
+
 export function isProductInactive(node) {
   if (!node || typeof node !== 'object') return false;
   if (
     node.isActive === false ||
     node.active === false ||
+    node.isWorking === false ||
     node.isClosed === true ||
     node.closed === true ||
     node.isArchived === true ||
@@ -1735,6 +1834,7 @@ export function isProductInactive(node) {
     node.statusDescription,
     node.state,
     node.stateName,
+    node.issueState,
     node.cardStatus,
     node.accountStatus,
     node.depositStatus,
@@ -1744,7 +1844,7 @@ export function isProductInactive(node) {
     node.lifeCycleStatus,
   ];
   const combined = statusFields
-    .map((v) => pickText(v) || (typeof v === 'string' ? v : ''))
+    .map(readStatusPair)
     .filter(Boolean)
     .join(' ')
     .toLowerCase();
@@ -1770,6 +1870,26 @@ export function extractAccountsFromPayload(
     }
   };
 
+  const recordStateFlag = (listName, node, reason) => {
+    if (!extractStats || !Array.isArray(extractStats[listName])) return;
+    if (extractStats[listName].length >= 25) return;
+    const stateCode =
+      typeof node?.state?.code === 'string'
+        ? node.state.code.slice(0, 32)
+        : typeof node?.status === 'string'
+        ? node.status.slice(0, 32)
+        : null;
+    const issueCode =
+      typeof node?.issueState?.code === 'string' ? node.issueState.code.slice(0, 32) : null;
+    extractStats[listName].push({
+      code: stateCode,
+      issueCode,
+      isWorking: typeof node?.isWorking === 'boolean' ? node.isWorking : null,
+      isHidden: typeof node?.isHidden === 'boolean' ? node.isHidden : null,
+      reason: reason || null,
+    });
+  };
+
   const walk = (node, depth = 0) => {
     if (!node || depth > 5) return;
     if (Array.isArray(node)) {
@@ -1793,6 +1913,9 @@ export function extractAccountsFromPayload(
       pickText(node.tariffName) ||
       pickText(node.product?.name) ||
       pickText(node.product?.title) ||
+      pickText(node.name?.client) ||
+      pickText(node.name?.short) ||
+      pickText(node.name?.info) ||
       pickText(node.title) ||
       pickText(node.name) ||
       pickText(node.label) ||
@@ -1828,7 +1951,10 @@ export function extractAccountsFromPayload(
     const hasRealProductId = Boolean(
       node.extId ||
         node.productId ||
+        node.maskNum ||
+        node.virtualNum ||
         node.accountNumber ||
+        node.detail?.accNum ||
         node.maskedNumber ||
         node.maskedPan ||
         node.cardNumber ||
@@ -1836,7 +1962,13 @@ export function extractAccountsFromPayload(
         node.contractNumber ||
         last4
     );
-    const isTxLike = Boolean(node.operationDate || node.transDate || node.merchant || node.operationId);
+    const isTxLike = Boolean(
+      node.operationDate ||
+        node.transDate ||
+        node.merchant ||
+        node.operationId ||
+        node.extOperationId
+    );
 
     if (
       rawName &&
@@ -1848,19 +1980,32 @@ export function extractAccountsFromPayload(
       else if (endpointKind === 'accounts') bump('accountsSeen');
       else if (endpointKind === 'deposits') bump('depositsSeen');
 
-      const expired = isCardExpired(node);
+      const expired = endpointKind === 'deposits' ? false : isCardExpired(node);
       const inactive = isProductInactive(node);
 
       if (expired) {
-        if (endpointKind === 'cards') bump('cardsSkippedExpired');
-        else bump('skippedInactiveOther');
+        if (endpointKind === 'cards') {
+          bump('cardsSkippedExpired');
+          recordStateFlag('cardsSkippedStates', node, 'expired');
+        } else {
+          bump('skippedInactiveOther');
+          if (endpointKind === 'deposits') recordStateFlag('depositsSkippedStates', node, 'expired');
+        }
         return;
       }
       if (inactive) {
-        if (endpointKind === 'cards') bump('cardsSkippedInactive');
-        else bump('skippedInactiveOther');
+        if (endpointKind === 'cards') {
+          bump('cardsSkippedInactive');
+          recordStateFlag('cardsSkippedStates', node, 'inactive');
+        } else {
+          bump('skippedInactiveOther');
+          if (endpointKind === 'deposits') recordStateFlag('depositsSkippedStates', node, 'inactive');
+        }
         return;
       }
+
+      if (endpointKind === 'cards') recordStateFlag('cardsKeptStates', node, 'kept');
+      else if (endpointKind === 'deposits') recordStateFlag('depositsKeptStates', node, 'kept');
 
       candidates.push({ node, rawName, balObj, balanceVal, hasBalance, last4, rawId });
       // Не спускаемся внутрь уже распознанного продукта, чтобы не цеплять вложенные тарифы/бонусы
@@ -2026,6 +2171,7 @@ export function extractOperationsFromPayload(payload, outList, accountsMap, conf
       node.createdDate ??
       node.createdAt ??
       node.authDate ??
+      node.authTimestamp ??
       node.date ??
       node.timestamp;
 
@@ -2043,14 +2189,16 @@ export function extractOperationsFromPayload(payload, outList, accountsMap, conf
       pickText(node.purpose) ||
       pickText(node.title) ||
       pickText(node.name) ||
+      pickText(node.category?.categoryName) ||
       pickText(node.category?.name) ||
+      pickText(node.defaultCategoryName) ||
       pickText(node.category);
 
     if (amountCandidate !== undefined && rawDate && description) {
       let amount = parseNumericAmount(amountCandidate);
       if (!Number.isFinite(amount) || amount === 0) return;
 
-      const statusText = `${pickText(node.status)} ${pickText(node.state)} ${pickText(node.operationStatus)} ${pickText(node.statusName)} ${pickText(node.subtitle)}`.toLowerCase();
+      const statusText = `${readStatusPair(node.status)} ${readStatusPair(node.state)} ${pickText(node.operationStatus)} ${pickText(node.statusName)} ${pickText(node.subtitle)}`.toLowerCase();
       if (CANCELLED_STATUS_RE.test(statusText)) {
         return;
       }
@@ -2080,7 +2228,13 @@ export function extractOperationsFromPayload(payload, outList, accountsMap, conf
           '',
       });
 
-      const opId = pickText(node.id) || pickText(node.operationId) || pickText(node.extId) || '';
+      const opId =
+        pickText(node.extOperationId) ||
+        pickText(node.id) ||
+        pickText(node.operationId) ||
+        pickText(node.extId) ||
+        pickText(node.boutrnno) ||
+        '';
       const rawKey = opId || `${dateStr}|${amount}|${description}|${matchedAcc.bankAccountId}`;
 
       if (!seenLocal.has(rawKey)) {
@@ -2107,7 +2261,12 @@ export function extractOperationsFromPayload(payload, outList, accountsMap, conf
           currency,
           description: description.slice(0, 220),
           payee,
-          category: pickText(node.category?.name) || pickText(node.category) || '',
+          category:
+            pickText(node.category?.categoryName) ||
+            pickText(node.category?.name) ||
+            pickText(node.defaultCategoryName) ||
+            pickText(node.category) ||
+            '',
           bankOperationId: opId,
         });
       }
@@ -2119,6 +2278,45 @@ export function extractOperationsFromPayload(payload, outList, accountsMap, conf
     }
   };
   walk(payload);
+}
+
+const DOM_ACTION_WORDS_RE =
+  /(?<![а-яёa-z0-9])(?:пополнить|перевести|оплатить|подробнее|премиум|открыть|заблокировать|скрыть|показать|реквизиты|ещ[её])(?![а-яёa-z0-9])/gi;
+
+export function parseDomProductText(rawText) {
+  const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  // Сначала вытаскиваем и вырезаем маску карты/счёта, чтобы 4 цифры не склеились с балансом
+  const maskMatch = text.match(/(?:\*|•+|x{2,})\s*(\d{4})\b/i);
+  const last4 = maskMatch ? maskMatch[1] : '';
+  const withoutMask = maskMatch ? text.replace(maskMatch[0], ' ') : text;
+
+  const balMatch = withoutMask.match(
+    /([+\-−–]?\s?\d{1,3}(?:[\s\u00A0\u202F]\d{3})*(?:[,.]\d{1,2})?|[+\-−–]?\s?\d+(?:[,.]\d{1,2})?)\s*(₽|USD|EUR|CNY)/i
+  );
+  if (!balMatch) return null;
+  const balance = parseNumericAmount(balMatch[1]);
+  if (!Number.isFinite(balance)) return null;
+  const currency = balMatch[2] === '₽' ? 'RUB' : balMatch[2].toUpperCase();
+
+  let cleanedName = withoutMask
+    .replace(balMatch[0], ' ')
+    .replace(DOM_ACTION_WORDS_RE, ' ')
+    .replace(/[•·|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+
+  let resolvedLast4 = last4;
+  if (!resolvedLast4) {
+    const tailMatch = cleanedName.match(/\b(\d{4})\s*$/);
+    if (tailMatch) {
+      resolvedLast4 = tailMatch[1];
+      cleanedName = cleanedName.replace(/\b\d{4}\s*$/, '').trim();
+    }
+  }
+  if (!isReadableName(cleanedName)) return null;
+  return { cleanedName, last4: resolvedLast4, balance, currency };
 }
 
 async function scrapeProductsDomFallback(page, accountsMap, config) {
@@ -2139,16 +2337,17 @@ async function scrapeProductsDomFallback(page, accountsMap, config) {
     .catch(() => []);
 
   for (const text of domProducts) {
-    const balMatch = text.match(/([+\-−–]?\s?\d[\d\s\u00A0\u202F]*[,.]?\d{0,2})\s*(₽|USD|EUR|CNY)/i);
-    if (!balMatch) continue;
-    const balance = parseNumericAmount(balMatch[1]);
-    if (!Number.isFinite(balance)) continue;
-    const currency = balMatch[2] === '₽' ? 'RUB' : balMatch[2].toUpperCase();
-    const cleanedName = text.replace(balMatch[0], '').trim().slice(0, 80);
-    if (!isReadableName(cleanedName)) continue;
+    const parsed = parseDomProductText(text);
+    if (!parsed) continue;
+    const { cleanedName, last4, balance, currency } = parsed;
     const { kind, accountRole, defaultPrefix } = detectProductKind(cleanedName, '');
-    const last4 = cleanedName.match(/(?:\*|•+|xx)?\s*(\d{4})\b/i)?.[1] || '';
-    const bankName = formatUniqueDisplayName(cleanedName, defaultPrefix, last4, currency, config.accountCurrency || 'RUB');
+    const bankName = formatUniqueDisplayName(
+      cleanedName,
+      defaultPrefix,
+      last4,
+      currency,
+      config.accountCurrency || 'RUB'
+    );
     const bankAccountId = buildBankAccountId('', kind, last4, bankName);
 
     if (!accountsMap.has(bankAccountId)) {

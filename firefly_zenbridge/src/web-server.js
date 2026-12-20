@@ -154,6 +154,11 @@ export function startAddonWebServer({
       return;
     }
 
+    if (req.method === 'GET' && pathname === '/api/operations/preview') {
+      sendJson(res, 200, syncEngine.getOperationsPreview());
+      return;
+    }
+
     if (req.method === 'POST' && pathname === '/api/accounts') {
       try {
         const body = await readJsonBody(req);
