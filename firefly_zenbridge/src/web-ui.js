@@ -80,10 +80,19 @@ export function renderAddonWebUi() {
     @media (max-width: 560px) { .two { grid-template-columns: 1fr; } }
     .otp-box {
       display: none; margin-top: 14px; padding: 14px; border-radius: 10px;
-      background: var(--warn-bg); border: 1px solid #fde68a;
+      background: var(--warn-bg); border: 2px solid #f59e0b;
     }
     .otp-box.active { display: block; }
-    .otp-title { font-size: 13px; font-weight: 600; color: var(--warn); margin-bottom: 6px; }
+    .otp-title { font-size: 13px; font-weight: 600; color: var(--warn); margin-bottom: 4px; }
+    .otp-step {
+      display: inline-block; font-size: 11px; font-weight: 600; color: #92400e;
+      background: #fef3c7; border: 1px solid #fcd34d; border-radius: 6px;
+      padding: 2px 8px; margin-bottom: 6px;
+    }
+    .otp-idle {
+      margin-top: 12px; padding: 10px 12px; border-radius: 8px;
+      background: #f8fafc; border: 1px dashed #cbd5e1; font-size: 12px; color: var(--muted);
+    }
     .shot-wrap {
       margin-top: 14px; border: 1px solid var(--line); border-radius: 8px;
       background: #0f172a; min-height: 170px; display: flex; align-items: center; justify-content: center;
@@ -184,13 +193,19 @@ export function renderAddonWebUi() {
           <button id="btn-reset" class="danger" type="button">Сбросить сессию</button>
         </div>
 
+        <div id="otp-idle" class="otp-idle">
+          После нажатия «Подключить / Проверить вход» здесь автоматически появится жёлтое поле для ввода номера телефона, а затем — для SMS/Push-кода и пароля.
+        </div>
+
         <div id="otp-box" class="otp-box">
+          <div class="otp-step" id="otp-step">Шаг входа</div>
           <div class="otp-title" id="otp-prompt">Требуется подтверждение</div>
           <p class="hint" style="margin-bottom:8px;">
-            Введённое значение передаётся напрямую в браузер в оперативной памяти и не попадает в логи или на диск.
+            Значение передаётся напрямую в браузер в оперативной памяти и не попадает в логи или на диск.
           </p>
           <div class="row">
-            <input id="otp-input" type="password" autocomplete="one-time-code" placeholder="Телефон или SMS-код" style="flex:1;margin:0;" />
+            <input id="otp-input" type="tel" autocomplete="off" placeholder="Введите значение" style="flex:1;min-width:160px;margin:0;" />
+            <button id="btn-otp-toggle" type="button" title="Показать или скрыть ввод">Показать</button>
             <button id="btn-otp-send" class="primary" type="button">Отправить</button>
             <button id="btn-otp-cancel" type="button">Отмена</button>
           </div>
@@ -365,6 +380,45 @@ export function renderAddonWebUi() {
     const base = window.location.pathname.replace(/\\/+$/, '');
     const apiUrl = (p) => base + p;
     let accountsState = [];
+    let lastPendingKey = '';
+    let lastRunningState = false;
+    let pollTimer = null;
+    let pollIntervalMs = 3500;
+
+    const STEP_META = {
+      phone: {
+        badge: 'Шаг 1 · Номер телефона',
+        type: 'tel',
+        inputMode: 'tel',
+        ac: 'tel',
+        placeholder: '+79991234567',
+        toggleText: 'Скрыть',
+      },
+      otp: {
+        badge: 'Шаг 2 · Код подтверждения (SMS / Push)',
+        type: 'text',
+        inputMode: 'numeric',
+        ac: 'one-time-code',
+        placeholder: 'Код из SMS или Push',
+        toggleText: 'Скрыть',
+      },
+      password: {
+        badge: 'Шаг 3 · Пароль / Код доступа',
+        type: 'password',
+        inputMode: 'text',
+        ac: 'current-password',
+        placeholder: 'Пароль или код входа',
+        toggleText: 'Показать',
+      },
+      card: {
+        badge: 'Проверка · Номер карты',
+        type: 'password',
+        inputMode: 'numeric',
+        ac: 'off',
+        placeholder: 'Номер карты ГПБ',
+        toggleText: 'Показать',
+      },
+    };
 
     const showMsg = (text, isErr) => {
       const el = document.getElementById('notice');
@@ -489,23 +543,54 @@ export function renderAddonWebUi() {
         document.getElementById('st-blocked').textContent = String(s.stats?.blockedThirdParty || 0);
 
         const otpBox = document.getElementById('otp-box');
+        const otpIdle = document.getElementById('otp-idle');
+        const otpInput = document.getElementById('otp-input');
+        const toggleBtn = document.getElementById('btn-otp-toggle');
         if (s.pendingInput) {
           otpBox.classList.add('active');
+          otpIdle.style.display = 'none';
+          const kind = s.pendingInput.kind || 'otp';
+          const meta = STEP_META[kind] || STEP_META.otp;
+          document.getElementById('otp-step').textContent = meta.badge;
           document.getElementById('otp-prompt').textContent = s.pendingInput.prompt;
+          const pendingKey = kind + ':' + (s.pendingInput.expiresAt || '');
+          if (pendingKey !== lastPendingKey) {
+            lastPendingKey = pendingKey;
+            otpInput.value = '';
+            otpInput.type = meta.type;
+            otpInput.inputMode = meta.inputMode;
+            otpInput.autocomplete = meta.ac;
+            otpInput.placeholder = meta.placeholder;
+            toggleBtn.textContent = meta.toggleText;
+            otpBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            setTimeout(() => otpInput.focus(), 100);
+          }
         } else {
+          lastPendingKey = '';
           otpBox.classList.remove('active');
+          otpIdle.style.display = 'block';
+        }
+
+        const wantInterval = s.running ? 1500 : 3500;
+        if (wantInterval !== pollIntervalMs) {
+          pollIntervalMs = wantInterval;
+          if (pollTimer) clearInterval(pollTimer);
+          pollTimer = setInterval(() => { loadStatus(); loadDebugSummary(); loadLogs(); }, pollIntervalMs);
         }
 
         const img = document.getElementById('shot-img');
         const empty = document.getElementById('shot-empty');
         if (s.hasScreenshot) {
-          img.src = apiUrl('/api/gpb/screenshot?t=' + Date.now());
+          if (s.running || lastRunningState || !img.src || img.style.display === 'none') {
+            img.src = apiUrl('/api/gpb/screenshot?t=' + Date.now());
+          }
           img.style.display = 'block';
           empty.style.display = 'none';
         } else {
           img.style.display = 'none';
           empty.style.display = 'block';
         }
+        lastRunningState = Boolean(s.running);
       } catch (e) {
         showMsg('Ошибка обновления статуса: ' + e.message, true);
       }
@@ -689,16 +774,41 @@ export function renderAddonWebUi() {
       } catch (e) { showMsg(e.message, true); }
     };
 
-    document.getElementById('btn-otp-send').onclick = async () => {
+    const submitOtpInput = async () => {
       const input = document.getElementById('otp-input');
       const val = input.value;
+      if (!val.trim()) {
+        showMsg('Введите значение перед отправкой.', true);
+        return;
+      }
       input.value = '';
       try {
         await req('/api/gpb/otp', 'POST', { value: val });
-        showMsg('Значение передано в активную сессию банка.');
+        showMsg('Значение передано в активную сессию банка. Ожидаем следующий экран...');
+        lastPendingKey = '';
         loadStatus();
       } catch (e) { showMsg(e.message, true); }
     };
+
+    document.getElementById('btn-otp-toggle').onclick = () => {
+      const input = document.getElementById('otp-input');
+      const btn = document.getElementById('btn-otp-toggle');
+      if (input.type === 'password') {
+        input.type = 'text';
+        btn.textContent = 'Скрыть';
+      } else {
+        input.type = 'password';
+        btn.textContent = 'Показать';
+      }
+    };
+
+    document.getElementById('btn-otp-send').onclick = submitOtpInput;
+    document.getElementById('otp-input').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submitOtpInput();
+      }
+    });
 
     document.getElementById('btn-otp-cancel').onclick = async () => {
       try {
@@ -736,7 +846,7 @@ export function renderAddonWebUi() {
     loadStatus();
     loadDebugSummary();
     loadLogs();
-    setInterval(() => { loadStatus(); loadDebugSummary(); loadLogs(); }, 3500);
+    pollTimer = setInterval(() => { loadStatus(); loadDebugSummary(); loadLogs(); }, pollIntervalMs);
   </script>
 </body>
 </html>`;

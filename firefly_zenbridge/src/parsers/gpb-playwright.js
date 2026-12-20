@@ -90,10 +90,182 @@ function writePrivateFile(filePath, content) {
   }
 }
 
+async function clickContinueButton(page) {
+  const submitBtn = page
+    .locator(
+      'button:has-text("Продолжить"), button:has-text("Далее"), button:has-text("Получить код"), button:has-text("Подтвердить"), button:has-text("Войти"), button[type="submit"]'
+    )
+    .first();
+  if (await submitBtn.isVisible().catch(() => false)) {
+    const disabled = await submitBtn.isDisabled().catch(() => false);
+    if (!disabled) {
+      await submitBtn.click().catch(() => {});
+      return true;
+    }
+  }
+  await page.keyboard.press('Enter').catch(() => {});
+  return false;
+}
+
+async function detectAuthScreen(page) {
+  return page
+    .evaluate(() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const url = window.location.href || '';
+      const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+      const lower = text.toLowerCase();
+      const visibleInputs = [...document.querySelectorAll('input')].filter((el) => {
+        const type = (el.getAttribute('type') || 'text').toLowerCase();
+        if (['hidden', 'checkbox', 'radio', 'submit', 'button'].includes(type)) return false;
+        return isVisible(el);
+      });
+
+      const hasPhone = visibleInputs.some((el) => {
+        const type = (el.getAttribute('type') || '').toLowerCase();
+        const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+        const name = (el.getAttribute('name') || '').toLowerCase();
+        return type === 'tel' || ac === 'tel' || name.includes('phone');
+      });
+
+      const hasPassword = visibleInputs.some(
+        (el) => (el.getAttribute('type') || '').toLowerCase() === 'password'
+      );
+
+      const singleCharOtpBoxes = visibleInputs.filter((el) => {
+        const maxLen = el.getAttribute('maxlength');
+        return maxLen === '1';
+      });
+
+      const hasOtpInput =
+        singleCharOtpBoxes.length >= 4 ||
+        visibleInputs.some((el) => {
+          const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+          const name = (el.getAttribute('name') || '').toLowerCase();
+          const ph = (el.getAttribute('placeholder') || '').toLowerCase();
+          return (
+            ac === 'one-time-code' ||
+            /otp|sms|code|код/.test(name) ||
+            /код|sms|смс/.test(ph)
+          );
+        });
+
+      const isOtpText = /код из смс|смс|sms|код подтвержден|push|пуш|введите код|отправили код/.test(
+        lower
+      );
+      const isPasswordText = /введите пароль|пароль|код доступа|придумайте код|пин-код|pin/.test(
+        lower
+      );
+      const isCardText = /номер карты|введите.*карты|данные карты/.test(lower);
+      const isWafForbidden =
+        /forbidden|access denied|request rejected/.test(lower) && text.length < 400;
+      const isCaptcha = /капча|captcha|подозрительная активность|доступ ограничен/.test(lower);
+      const isLoginUrl = /\/login|\/auth/i.test(url);
+
+      let kind = 'unknown';
+      if (isWafForbidden) kind = 'waf';
+      else if (isCaptcha) kind = 'captcha';
+      else if (hasOtpInput || (isOtpText && visibleInputs.length > 0 && !hasPhone)) kind = 'otp';
+      else if (hasPassword || (isPasswordText && visibleInputs.length > 0 && !hasPhone)) {
+        kind = 'password';
+      } else if (isCardText && visibleInputs.length > 0 && !hasPhone) kind = 'card';
+      else if (hasPhone) kind = 'phone';
+      else if (!isLoginUrl && text.length > 100 && visibleInputs.length === 0) kind = 'authenticated';
+
+      return {
+        kind,
+        isLoginUrl,
+        visibleInputsCount: visibleInputs.length,
+        singleCharOtpCount: singleCharOtpBoxes.length,
+        hasPhone,
+        hasPassword,
+        hasOtpInput,
+        textPreview: text.slice(0, 600),
+      };
+    })
+    .catch(() => ({
+      kind: 'unknown',
+      isLoginUrl: false,
+      visibleInputsCount: 0,
+      singleCharOtpCount: 0,
+      hasPhone: false,
+      hasPassword: false,
+      hasOtpInput: false,
+      textPreview: '',
+    }));
+}
+
+async function fillGpbPhone(page, rawPhone, logger) {
+  const phoneInput = page
+    .locator('input[type="tel"], input[autocomplete="tel"], input[name*="phone"]')
+    .first();
+
+  let digits = String(rawPhone || '').replace(/\D/g, '');
+  if (digits.length === 11 && (digits.startsWith('7') || digits.startsWith('8'))) {
+    digits = digits.slice(1);
+  } else if (digits.length > 10 && digits.startsWith('7')) {
+    digits = digits.slice(1);
+  }
+
+  await phoneInput.click({ timeout: 10000 });
+  const existing = (await phoneInput.inputValue().catch(() => '')) || '';
+  const existingDigits = existing.replace(/\D/g, '');
+
+  // В форме ib.online.gpb.ru рядом с input нарисован '+', а внутри поля уже часто стоит '+7'
+  if (existingDigits === '7' && digits.length === 10) {
+    await phoneInput.press('End').catch(() => {});
+    await phoneInput.pressSequentially(digits, { delay: 45 });
+  } else if (digits.length === 10) {
+    await phoneInput.fill('').catch(() => {});
+    await phoneInput.pressSequentially(`7${digits}`, { delay: 45 });
+  } else {
+    await phoneInput.fill('').catch(() => {});
+    await phoneInput.pressSequentially(String(rawPhone || '').replace(/[^\d]/g, ''), { delay: 45 });
+  }
+
+  const afterDigits = ((await phoneInput.inputValue().catch(() => '')) || '').replace(/\D/g, '');
+  logger.debug('gpb', `Поле телефона заполнено (цифр=${afterDigits.length})`);
+
+  // Если маска сбросила ввод и цифр слишком мало — пробуем запасной fill()
+  if (digits.length === 10 && afterDigits.length < 10) {
+    await phoneInput.fill(`7${digits}`).catch(() => {});
+  }
+}
+
+async function fillGpbOtp(page, rawCode, singleCharCount) {
+  const code = String(rawCode || '').replace(/\s+/g, '');
+  if (singleCharCount >= 4) {
+    const boxes = page.locator('input[maxlength="1"]:visible');
+    const count = await boxes.count().catch(() => 0);
+    for (let i = 0; i < Math.min(count, code.length); i += 1) {
+      await boxes.nth(i).click().catch(() => {});
+      await boxes.nth(i).fill(code[i]).catch(() => {});
+    }
+    return;
+  }
+
+  const otpInput = page
+    .locator(
+      'input[autocomplete="one-time-code"], input[name*="otp"], input[name*="sms"], input[name*="code"], input[inputmode="numeric"], input[type="tel"], input[type="text"]'
+    )
+    .first();
+  await otpInput.click({ timeout: 10000 }).catch(() => {});
+  await otpInput.fill('').catch(() => {});
+  await otpInput.pressSequentially(code, { delay: 50 });
+}
+
 /**
  * Автономный парсер Газпромбанка (Playwright + Chromium) с расширенной диагностикой.
  * - Маскирует HeadlessChrome в User-Agent и скрывает navigator.webdriver.
- * - Детектирует HTTP 403 / WAF Forbidden / Transaction ID / TLS-ошибки и пишет понятный диагноз.
+ * - Дожидается рендера микрофронтенда ib-auth и проводит многошаговый вход (телефон -> SMS/Push -> пароль/карта).
  * - Сохраняет обезличенный отладочный пакет (/data/debug/report_latest.json,
  *   gpb_dom_latest.html, gpb_latest.png), доступный для скачивания в веб-UI.
  */
@@ -474,21 +646,34 @@ export async function runGpbPlaywright({
       }
     }
 
-    await page.waitForTimeout(3500);
+    // Ждём рендера микрофронтенда входа ib-auth или личного кабинета (до 25 сек вместо фиксированных 3.5 сек)
+    let authState = await detectAuthScreen(page);
+    const waitDeadline = Date.now() + 25000;
+    while (Date.now() < waitDeadline) {
+      if (
+        mainNavStatus === 403 ||
+        ['waf', 'captcha', 'phone', 'otp', 'password', 'card', 'authenticated'].includes(
+          authState.kind
+        ) ||
+        accountsMap.size > 0
+      ) {
+        break;
+      }
+      await page.waitForTimeout(700);
+      authState = await detectAuthScreen(page);
+    }
+
     webdriverFlag = await page.evaluate(() => navigator.webdriver).catch(() => null);
     await captureDomDiagnostics();
 
-    const bodyText = domDiagnostics?.textPreview || '';
+    const bodyText = domDiagnostics?.textPreview || authState.textPreview || '';
     const txMatch = bodyText.match(/Transaction\s*ID\s*:\s*([A-Za-z0-9\-]{8,64})/i);
     if (txMatch) {
       transactionId = txMatch[1];
     }
 
     // Детект WAF / HTTP 403 / блокировки по IP или отпечатку браузера
-    if (
-      mainNavStatus === 403 ||
-      (/forbidden|access denied|request rejected/i.test(bodyText) && bodyText.length < 400)
-    ) {
+    if (mainNavStatus === 403 || authState.kind === 'waf') {
       diagnosis = 'WAF_FORBIDDEN';
       await saveScreenshot('waf_forbidden');
       const hint = transactionId ? ` Transaction ID: ${transactionId}.` : '';
@@ -497,95 +682,196 @@ export async function runGpbPlaywright({
       throw new Error(`GPB_WAF_FORBIDDEN:${fatalError}`);
     }
 
-    if (/капча|captcha|подозрительная активность|доступ ограничен/i.test(bodyText)) {
+    if (authState.kind === 'captcha') {
       diagnosis = 'ANTIFRAUD_CAPTCHA';
       await saveScreenshot('antifraud');
       fatalError = 'Обнаружена капча или проверка антифрода Газпромбанка.';
       throw new Error('GPB_ANTIFRAUD_CHALLENGE');
     }
 
-    // Проверка на необходимость входа (номер телефона)
-    const phoneInput = page.locator('input[type="tel"], input[name*="phone"]').first();
-    if (await phoneInput.isVisible().catch(() => false)) {
-      diagnosis = 'LOGIN_REQUIRED';
-      await saveScreenshot('login_phone');
-      if (!interactive) {
-        fatalError = 'Сессия не авторизована — нажмите «Подключить / Проверить вход» для ввода телефона и OTP.';
-        throw new Error('GPB_SESSION_EXPIRED_USE_WEB_UI');
-      }
-      const phone = await otpQueue.requestInput({
-        source: 'gazprombank',
-        kind: 'phone',
-        prompt: 'Введите номер телефона для входа в Газпромбанк (данные передаются напрямую в банк)',
-      });
-      await phoneInput.fill(phone);
-      const submitBtn = page
-        .locator(
-          'button[type="submit"], button:has-text("Далее"), button:has-text("Получить код"), button:has-text("Войти")'
-        )
-        .first();
-      if (await submitBtn.isVisible().catch(() => false)) {
-        await submitBtn.click().catch(() => {});
-      } else {
-        await page.keyboard.press('Enter');
-      }
-      await page.waitForTimeout(3500);
-      await saveScreenshot('after_phone');
+    // Закрываем баннер cookies, чтобы не перекрывал кнопки входа
+    const cookieClose = page.locator('button:has-text("Закрыть")').first();
+    if (await cookieClose.isVisible().catch(() => false)) {
+      await cookieClose.click().catch(() => {});
     }
 
-    // Проверка на поле SMS / Push OTP-кода
-    const otpInput = page
-      .locator(
-        'input[autocomplete="one-time-code"], input[name*="otp"], input[name*="sms"], input[name*="code"]'
-      )
-      .first();
-    if (await otpInput.isVisible().catch(() => false)) {
-      diagnosis = 'OTP_REQUIRED';
-      await saveScreenshot('otp_required');
-      const code = await otpQueue.requestInput({
-        source: 'gazprombank',
-        kind: 'otp',
-        prompt: 'Введите одноразовый SMS/Push-код от Газпромбанка',
-      });
-      await otpInput.fill(code);
-      await page.keyboard.press('Enter');
-      await page.waitForTimeout(4500);
-      await saveScreenshot('after_otp');
+    // Многошаговая авторизация: телефон -> SMS/Push-код -> пароль/код доступа/номер карты
+    const attempts = { phone: 0, otp: 0, password: 0, card: 0 };
+    const authStepsDone = [];
+    for (let step = 0; step < 6; step += 1) {
+      authState = await detectAuthScreen(page);
+      if (accountsMap.size > 0 || authState.kind === 'authenticated') {
+        break;
+      }
+      if (authState.kind === 'waf') {
+        diagnosis = 'WAF_FORBIDDEN';
+        await saveScreenshot('waf_forbidden');
+        fatalError = 'WAF/антифрод Газпромбанка заблокировал страницу во время входа.';
+        throw new Error(`GPB_WAF_FORBIDDEN:${fatalError}`);
+      }
+      if (authState.kind === 'captcha') {
+        diagnosis = 'ANTIFRAUD_CAPTCHA';
+        await saveScreenshot('antifraud');
+        fatalError = 'Обнаружена капча или проверка антифрода Газпромбанка.';
+        throw new Error('GPB_ANTIFRAUD_CHALLENGE');
+      }
+
+      if (!['phone', 'otp', 'password', 'card'].includes(authState.kind)) {
+        if (!authState.isLoginUrl) break;
+        await page.waitForTimeout(1500);
+        continue;
+      }
+
+      const kind = authState.kind;
+      if (attempts[kind] >= 2) {
+        diagnosis = 'AUTH_FAILED';
+        await saveScreenshot(`auth_stuck_${kind}`);
+        fatalError = `Авторизация остановилась на шаге «${kind}» после 2 попыток — проверьте скриншот и отчёт.`;
+        throw new Error(`GPB_AUTH_STUCK:${kind}`);
+      }
+      attempts[kind] += 1;
+
+      await saveScreenshot(`auth_${kind}_${attempts[kind]}`);
+
+      if (!interactive) {
+        diagnosis = 'LOGIN_REQUIRED';
+        fatalError = 'Сессия не авторизована — нажмите «Подключить / Проверить вход» для ввода телефона и кода подтверждения.';
+        throw new Error('GPB_SESSION_EXPIRED_USE_WEB_UI');
+      }
+
+      try {
+        if (kind === 'phone') {
+          diagnosis = 'PHONE_REQUIRED';
+          logger.info('gpb', 'Открыт экран входа ГПБ — ожидание номера телефона на веб-странице');
+          const phone = await otpQueue.requestInput({
+            source: 'gazprombank',
+            kind: 'phone',
+            prompt:
+              attempts.phone > 1
+                ? 'Газпромбанк снова просит телефон. Введите номер в формате +79XXXXXXXXX'
+                : 'Введите номер телефона для входа в Газпромбанк (например, +79991234567)',
+          });
+          await fillGpbPhone(page, phone, logger);
+          await clickContinueButton(page);
+          authStepsDone.push('phone');
+        } else if (kind === 'otp') {
+          diagnosis = 'OTP_REQUIRED';
+          logger.info('gpb', 'Газпромбанк запросил SMS/Push-код — ожидание ввода на веб-странице');
+          const code = await otpQueue.requestInput({
+            source: 'gazprombank',
+            kind: 'otp',
+            prompt:
+              attempts.otp > 1
+                ? 'Введите SMS/Push-код повторно (проверьте последнее сообщение от ГПБ)'
+                : 'Введите одноразовый SMS/Push-код от Газпромбанка',
+          });
+          await fillGpbOtp(page, code, authState.singleCharOtpCount);
+          await page.waitForTimeout(600);
+          await clickContinueButton(page);
+          authStepsDone.push('otp');
+        } else if (kind === 'password') {
+          diagnosis = 'PASSWORD_REQUIRED';
+          logger.info('gpb', 'Газпромбанк запросил пароль / код доступа — ожидание ввода на веб-странице');
+          const pwd = await otpQueue.requestInput({
+            source: 'gazprombank',
+            kind: 'password',
+            prompt: 'Введите пароль или код доступа к личному кабинету Газпромбанка',
+          });
+          const pwdInput = page.locator('input[type="password"]').first();
+          await pwdInput.click({ timeout: 10000 }).catch(() => {});
+          await pwdInput.fill(pwd);
+          await clickContinueButton(page);
+          authStepsDone.push('password');
+        } else if (kind === 'card') {
+          diagnosis = 'CARD_REQUIRED';
+          logger.info('gpb', 'Газпромбанк запросил номер карты для первого входа');
+          const cardNum = await otpQueue.requestInput({
+            source: 'gazprombank',
+            kind: 'card',
+            prompt: 'Введите номер карты Газпромбанка (банк просит для первого входа; нигде не сохраняется)',
+          });
+          const cardInput = page.locator('input:visible').first();
+          await cardInput.click({ timeout: 10000 }).catch(() => {});
+          await cardInput.fill(cardNum.replace(/\s+/g, ''));
+          await clickContinueButton(page);
+          authStepsDone.push('card');
+        }
+      } catch (inputErr) {
+        if (/INPUT_TIMEOUT/.test(inputErr.message)) {
+          diagnosis = 'AUTH_TIMEOUT';
+          fatalError = 'Время ожидания ввода телефона или кода подтверждения истекло.';
+        } else if (/INPUT_CANCELLED/.test(inputErr.message)) {
+          diagnosis = 'AUTH_CANCELLED';
+          fatalError = 'Вход отменён пользователем на веб-странице аддона.';
+        }
+        throw inputErr;
+      }
+
+      // Ждём смены экрана до 12 секунд после отправки шага
+      const nextDeadline = Date.now() + 12000;
+      const prevKind = kind;
+      await page.waitForTimeout(1800);
+      while (Date.now() < nextDeadline) {
+        const probe = await detectAuthScreen(page);
+        if (probe.kind !== prevKind || accountsMap.size > 0 || !probe.isLoginUrl) {
+          break;
+        }
+        await page.waitForTimeout(900);
+      }
+      await saveScreenshot(`after_${kind}_${attempts[kind]}`);
     }
 
     await page.waitForTimeout(2500);
 
-    if (accountsMap.size === 0) {
+    // Если всё ещё на /login без данных — фиксируем точный диагноз, не маскируя это под пустой парсинг
+    const postAuthState = await detectAuthScreen(page);
+    if (
+      postAuthState.isLoginUrl &&
+      accountsMap.size === 0 &&
+      ['phone', 'otp', 'password', 'card'].includes(postAuthState.kind)
+    ) {
+      diagnosis = 'LOGIN_REQUIRED';
+      await saveScreenshot('login_still_required');
+      fatalError = `Страница осталась на экране входа (${postAuthState.kind}). Проверьте скриншот и повторите попытку.`;
+      logger.warn('gpb', fatalError);
+    }
+
+    if (accountsMap.size === 0 && !postAuthState.isLoginUrl) {
       await scrapeProductsDomFallback(page, accountsMap, config);
     }
 
-    const historyLink = page
-      .locator('a:has-text("История"), button:has-text("История"), a[href*="history"]')
-      .first();
-    if (await historyLink.isVisible().catch(() => false)) {
-      await historyLink.click().catch(() => {});
-      await page.waitForTimeout(3000);
-    }
-
-    for (let step = 0; step < 5; step += 1) {
-      await page.mouse.wheel(0, 900);
-      await page.waitForTimeout(1100 + Math.floor(Math.random() * 500));
-    }
-
     let usedDomFallback = false;
-    if (rawOperations.length === 0) {
-      usedDomFallback = true;
-      logger.warn('gpb', 'JSON-операции не перехвачены — запуск DOM fallback');
-      const domOps = await scrapeDomFallback(page, accountsMap, config);
-      rawOperations.push(...domOps);
+    if (!postAuthState.isLoginUrl) {
+      const historyLink = page
+        .locator('a:has-text("История"), button:has-text("История"), a[href*="history"]')
+        .first();
+      if (await historyLink.isVisible().catch(() => false)) {
+        await historyLink.click().catch(() => {});
+        await page.waitForTimeout(3000);
+      }
+
+      for (let step = 0; step < 5; step += 1) {
+        await page.mouse.wheel(0, 900);
+        await page.waitForTimeout(1100 + Math.floor(Math.random() * 500));
+      }
+
+      if (rawOperations.length === 0) {
+        usedDomFallback = true;
+        logger.warn('gpb', 'JSON-операции не перехвачены — запуск DOM fallback');
+        const domOps = await scrapeDomFallback(page, accountsMap, config);
+        rawOperations.push(...domOps);
+      }
     }
 
     await captureDomDiagnostics();
     await saveScreenshot(dumpOnly ? 'dump' : 'complete');
 
     const discoveredAccounts = [...accountsMap.values()];
-    diagnosis =
-      discoveredAccounts.length > 0 || rawOperations.length > 0 ? 'OK' : 'NO_DATA_EXTRACTED';
+    if (discoveredAccounts.length > 0 || rawOperations.length > 0) {
+      diagnosis = 'OK';
+    } else if (diagnosis !== 'LOGIN_REQUIRED') {
+      diagnosis = 'NO_DATA_EXTRACTED';
+    }
 
     let dumpFile = null;
     if (dumpOnly) {

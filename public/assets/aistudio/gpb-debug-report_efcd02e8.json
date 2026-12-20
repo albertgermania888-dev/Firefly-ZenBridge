@@ -1,0 +1,882 @@
+{
+  "generatedAt": "2026-12-20T15:51:12.055Z",
+  "mode": "connect",
+  "diagnosis": "NO_DATA_EXTRACTED",
+  "fatalError": null,
+  "wafTransactionId": null,
+  "entryUrl": "https://online.gpb.ru/",
+  "finalUrl": "https://ib.online.gpb.ru/login",
+  "mainNavStatus": 200,
+  "mainNavHeaders": {
+    "accept-ranges": "bytes",
+    "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+    "content-encoding": "gzip",
+    "content-length": "1290",
+    "content-security-policy": "default-src 'self' ws: blob: *.online.gpb.ru *.online.gpb.ru:3000 https://onlineapi.gpb.ru:54293 https://asgdu.online.gpb.ru:5443 wss://chat.online.gpb.ru 127.0.0.1:* https://search-maps.yandex.ru htt",
+    "content-type": "text/html",
+    "date": "Sun, 20 Dec 2026 15:50:58 GMT",
+    "etag": "\"6b253c60-50a\"",
+    "ibk-trace": "ibk-p01nbl-root",
+    "last-modified": "Fri, 18 Dec 2026 14:00:00 GMT",
+    "referrer-policy": "origin-when-cross-origin",
+    "strict-transport-security": "max-age=31536000; includeSubDomains",
+    "vary": "Accept-Encoding",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "SAMEORIGIN"
+  },
+  "redirectChain": [
+    "https://online.gpb.ru/",
+    "https://ib.online.gpb.ru/"
+  ],
+  "environment": {
+    "nodeVersion": "v22.24.0",
+    "platform": "linux",
+    "arch": "x64",
+    "chromiumPath": "/usr/bin/chromium",
+    "chromiumExists": true,
+    "browserVersion": "156.0.8078.149",
+    "proxyConfigured": false,
+    "caCertificates": {
+      "russianRootCa": {
+        "exists": true,
+        "bytes": 2088
+      },
+      "russianSubCa": {
+        "exists": true,
+        "bytes": 2616
+      },
+      "systemBundle": {
+        "exists": true,
+        "bytes": 226779
+      },
+      "nodeExtraCaCerts": "/etc/ssl/certs/ca-certificates.crt"
+    },
+    "zenPlugins": {
+      "enabled": true,
+      "repoPresent": true,
+      "pluginsRootExists": true,
+      "pluginsCount": 107,
+      "gazprombankPluginFound": false,
+      "matchedDir": null,
+      "entryPath": null
+    }
+  },
+  "fingerprint": {
+    "userAgentUsed": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+    "locale": "ru-RU",
+    "timezoneId": "Europe/Moscow",
+    "viewport": {
+      "width": 1366,
+      "height": 900
+    },
+    "headless": true
+  },
+  "stats": {
+    "accountsFound": 0,
+    "operationsFound": 0,
+    "endpointsCaptured": 0,
+    "blockedThirdParty": 1,
+    "networkRequestsRecorded": 74
+  },
+  "blockedHosts": {
+    "mc.yandex.ru": 1
+  },
+  "endpoints": [],
+  "domDiagnostics": {
+    "title": "Интернет-банк Газпромбанк: вход в личный кабинет",
+    "textPreview": "Добавьте иконку банка на экран «Домой» Смотреть как Привет! Начнем? Укажите номер телефона Номер телефона + Продолжить Вход по QR-коду Заказать карту за пару минут на сайте банка Войти без карты Через Госуслуги и Биометрию 400 бесплатно для абонентов МТС, Билайн, Tele2 и Мегафон по России [PHONE_REDACTED] бесплатно по всей России Версия: 2.31.8 © 1990-2026, Банк ГПБ (АО) Генеральная лицензия Банка России №354 Банк ГПБ (АО) использует cookie-файлы. Подробнее о cookies Закрыть",
+    "inputsCount": 1,
+    "buttonsCount": 4,
+    "formsCount": 0,
+    "iframesCount": 1,
+    "inputs": [
+      {
+        "type": "tel",
+        "name": "",
+        "id": "",
+        "autocomplete": "tel",
+        "placeholder": "",
+        "visible": true
+      }
+    ],
+    "buttons": [
+      {
+        "text": "",
+        "type": "button",
+        "visible": true
+      },
+      {
+        "text": "Продолжить",
+        "type": "button",
+        "visible": true
+      },
+      {
+        "text": "Вход по QR-коду",
+        "type": "button",
+        "visible": true
+      },
+      {
+        "text": "Закрыть",
+        "type": "button",
+        "visible": true
+      }
+    ],
+    "iframes": [
+      {
+        "src": ""
+      }
+    ]
+  },
+  "consoleMessages": [
+    {
+      "type": "error",
+      "text": "Failed to load resource: net::ERR_BLOCKED_BY_CLIENT.Inspector"
+    },
+    {
+      "type": "warning",
+      "text": "[.WebGL-0x2e74001dfe00]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels"
+    },
+    {
+      "type": "warning",
+      "text": "[.WebGL-0x2e74001dfe00]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels"
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 403 ()"
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 403 ()"
+    },
+    {
+      "type": "error",
+      "text": "Failed to load resource: the server responded with a status of 403 ()"
+    },
+    {
+      "type": "warning",
+      "text": "[.WebGL-0x2e74001dfe00]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels"
+    },
+    {
+      "type": "warning",
+      "text": "[.WebGL-0x2e74001e1000]GL Driver Message (OpenGL, Performance, GL_CLOSE_PATH_NV, High): GPU stall due to ReadPixels (this message will no longer repeat)"
+    }
+  ],
+  "pageErrors": [],
+  "networkTrace": [
+    {
+      "method": "GET",
+      "status": 301,
+      "host": "online.gpb.ru",
+      "url": "https://online.gpb.ru/",
+      "resourceType": "document",
+      "contentType": "text/html",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/",
+      "resourceType": "document",
+      "contentType": "text/html",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/styles/app-loader.css",
+      "resourceType": "stylesheet",
+      "contentType": "text/css",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/scripts/last-background-color.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/manifest.json",
+      "resourceType": "manifest",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/scripts/fixMetaChrome.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/icons/splash-logo.webp",
+      "resourceType": "image",
+      "contentType": "image/webp",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/scripts/antifrod.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/main.6bec87e7.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/css/152625.744de051.chunk.css",
+      "resourceType": "stylesheet",
+      "contentType": "text/css",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/736038.abb01c51.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/152625.e63f2bb7.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/20791.111b6788.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/545403.177ac267.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/882858.48c27cd0.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/799153.aabb2b6b.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/524062.fbc0ca52.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/media/disconnect.a68528b3..webp",
+      "resourceType": "image",
+      "contentType": "image/webp",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/media/connect.04c87cbb..webp",
+      "resourceType": "image",
+      "contentType": "image/webp",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/settings.json",
+      "resourceType": "fetch",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/meta.json",
+      "resourceType": "fetch",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/icons/light-favicon/favicon-192x192.png",
+      "resourceType": "other",
+      "contentType": "image/png",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/icons/light-favicon/favicon-32x32.png",
+      "resourceType": "other",
+      "contentType": "image/png",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 0,
+      "host": "mc.yandex.ru",
+      "url": "https://mc.yandex.ru/metrika/tag.js",
+      "resourceType": "script",
+      "blocked": true
+    },
+    {
+      "method": "GET",
+      "status": 0,
+      "host": "mc.yandex.ru",
+      "url": "https://mc.yandex.ru/metrika/tag.js",
+      "resourceType": "script",
+      "blocked": false,
+      "error": "net::ERR_BLOCKED_BY_CLIENT.Inspector"
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/93f4af2eaa85d183ef70.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/media/Gazprombank-Sans-Regular.cc862147..woff2",
+      "resourceType": "font",
+      "contentType": "font/woff2",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "auth.online.gpb.ru",
+      "url": "https://auth.online.gpb.ru/api/fl/idw-gpb-omni-js",
+      "resourceType": "xhr",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "host": "auth.online.gpb.ru",
+      "url": "https://auth.online.gpb.ru/api/fl/",
+      "resourceType": "xhr",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "host": "omni.online.gpb.ru",
+      "url": "https://omni.online.gpb.ru/omni-adapter-son/api/v1/son/list",
+      "resourceType": "xhr",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "omni.online.gpb.ru",
+      "url": "https://omni.online.gpb.ru/omni-pre-login-feature-adapter/api/v1/feature/featureList",
+      "resourceType": "xhr",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/media/Gazprombank-Sans-Medium.119d8127..woff2",
+      "resourceType": "font",
+      "contentType": "font/woff2",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/965514.9b4f1979.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/687398.c6322a83.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/622234.29d1e97e.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/wildAnimals-Panda_40.4a84dbf9.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/612543.a54cf8b2.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/830266.8c758118.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/650911.2c921ccc.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "s.gazprombank.ru",
+      "url": "https://s.gazprombank.ru/",
+      "resourceType": "fetch",
+      "contentType": "application/octet-stream, application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/589446.31acf4cf.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/521638.b9d09b3c.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "host": "auth.online.gpb.ru",
+      "url": "https://auth.online.gpb.ru/api/fl/",
+      "resourceType": "xhr",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/33479.4d91b0c6.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/318048.73b4ec4d.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/624099.aa04982e.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/778221.778fd598.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/279526.3be5ff7a.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/730152.60e9a233.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/js/664603.07211851.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "mon.online.gpb.ru",
+      "url": "https://mon.online.gpb.ru:3000/api/14/envelope/",
+      "resourceType": "fetch",
+      "contentType": "text/html",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 0,
+      "host": "mon.online.gpb.ru",
+      "url": "https://mon.online.gpb.ru:3000/api/14/envelope/",
+      "resourceType": "fetch",
+      "blocked": false,
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "method": "GET",
+      "status": 403,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/media/pwa-install-icon.6d7d0f91..webp",
+      "resourceType": "image",
+      "contentType": "text/plain",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/remoteEntry.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "host": "mon.online.gpb.ru",
+      "url": "https://mon.online.gpb.ru:3000/api/14/envelope/",
+      "resourceType": "fetch",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 403,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/media/pwa-install-icon.6d7d0f91..webp",
+      "resourceType": "image",
+      "contentType": "text/plain",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/media/Gazprombank-Sans-DemiBold.510774f6..woff2",
+      "resourceType": "font",
+      "contentType": "font/woff2",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "s.gazprombank.ru",
+      "url": "https://s.gazprombank.ru/",
+      "resourceType": "fetch",
+      "contentType": "application/octet-stream, application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/js/63140.93ad5bdc.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/js/64487.a5c12c27.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/js/3906.15c4a375.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/js/65619.8b48301a.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/js/52718.a1888b9a.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/js/620.40d5d8f3.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/settings.json",
+      "resourceType": "fetch",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "host": "auth.online.gpb.ru",
+      "url": "https://auth.online.gpb.ru/api/fl/",
+      "resourceType": "xhr",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/meta.json",
+      "resourceType": "fetch",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/js/65424.cceeda47.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/js/17159.c2ce1fa7.chunk.js",
+      "resourceType": "script",
+      "contentType": "application/javascript",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 403,
+      "host": "ib.online.gpb.ru",
+      "url": "https://ib.online.gpb.ru/ib-auth/media/passLockerOld_120.705b1538..webp",
+      "resourceType": "image",
+      "contentType": "text/plain",
+      "blocked": false
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "host": "omni.online.gpb.ru",
+      "url": "https://omni.online.gpb.ru/omni-pre-login-feature-adapter/api/v1/feature/featureList",
+      "resourceType": "xhr",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "host": "auth.online.gpb.ru",
+      "url": "https://auth.online.gpb.ru/api/fl/",
+      "resourceType": "xhr",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "host": "auth.online.gpb.ru",
+      "url": "https://auth.online.gpb.ru/api/fl/",
+      "resourceType": "xhr",
+      "contentType": "application/json",
+      "blocked": false
+    },
+    {
+      "method": "POST",
+      "status": 200,
+      "host": "mon.online.gpb.ru",
+      "url": "https://mon.online.gpb.ru:3000/api/14/envelope/",
+      "resourceType": "fetch",
+      "contentType": "application/json",
+      "blocked": false
+    }
+  ],
+  "recentLogs": [
+    {
+      "ts": "2026-12-20T15:51:12.054Z",
+      "level": "info",
+      "scope": "gpb",
+      "message": "Сессия завершена: статус=200, диагноз=NO_DATA_EXTRACTED, счетов/карт=0, операций=0, заблокировано 3-х лиц=1"
+    },
+    {
+      "ts": "2026-12-20T15:51:12.054Z",
+      "level": "debug",
+      "scope": "gpb",
+      "message": "Обновлён локальный скриншот (complete)"
+    },
+    {
+      "ts": "2026-12-20T15:51:11.907Z",
+      "level": "warn",
+      "scope": "gpb",
+      "message": "JSON-операции не перехвачены — запуск DOM fallback"
+    },
+    {
+      "ts": "2026-12-20T15:50:57.540Z",
+      "level": "info",
+      "scope": "gpb",
+      "message": "Открытие https://online.gpb.ru/ (маскировка HeadlessChrome + блокировка 3-х лиц)..."
+    },
+    {
+      "ts": "2026-12-20T15:49:34.476Z",
+      "level": "info",
+      "scope": "gpb",
+      "message": "Сессия, профиль Chromium и локальные отладочные файлы удалены"
+    },
+    {
+      "ts": "2026-12-20T15:47:07.833Z",
+      "level": "info",
+      "scope": "web",
+      "message": "Локальный веб-интерфейс аддона запущен на порту 8099 (ingressOnly=true)"
+    },
+    {
+      "ts": "2026-12-20T15:47:07.826Z",
+      "level": "info",
+      "scope": "boot",
+      "message": "Планировщик активен (15 */4 * * *), источник: Газпромбанк"
+    },
+    {
+      "ts": "2026-12-20T15:47:07.814Z",
+      "level": "info",
+      "scope": "boot",
+      "message": "Запуск автономного Firefly ZenBridge (без Gemini API и Telegram)"
+    }
+  ]
+}
