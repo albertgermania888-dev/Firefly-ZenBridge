@@ -204,7 +204,7 @@ export function saveDiscoveredAccounts(config, accounts) {
 }
 
 const STALE_DOM_JUNK_RE =
-  /пополнитьперевести|перевестипополнить|пополнить\s+перевести|перевести\s+пополнить/i;
+  /(?:пополнить|перевести|оплатить|подробнее)\s*(?:пополнить|перевести|оплатить|подробнее|реквизиты|скрыть)/i;
 
 function normalizeNameForDedup(name) {
   return String(name || '')

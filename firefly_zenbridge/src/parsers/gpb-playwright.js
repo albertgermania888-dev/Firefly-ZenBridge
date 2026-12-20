@@ -685,7 +685,10 @@ export async function runGpbPlaywright({
   const lastOkReportPath = path.join(config.debugDir, 'report_last_ok.json');
   const latestHtmlPath = path.join(config.debugDir, 'gpb_dom_latest.html');
 
+  const runStartedAt = Date.now();
   const hasSavedSnapshot = fs.existsSync(getSessionFilePath(config));
+  const entryUrlReason =
+    !interactive && hasSavedSnapshot ? 'saved_snapshot_ib' : 'configured_entry';
   const entryUrl =
     !interactive && hasSavedSnapshot
       ? 'https://ib.online.gpb.ru/'
@@ -695,6 +698,7 @@ export async function runGpbPlaywright({
   const accountsMap = new Map();
   // Строго в оперативной памяти: никогда не логируется и не пишется в отчёты/конфиг
   const extIdsByBankAccountId = new Map();
+  const domFallbackIds = new Set();
   let opsReqTemplate = null;
   const extractStats = {
     cardsSeen: 0,
@@ -710,6 +714,15 @@ export async function runGpbPlaywright({
     depositsKeptStates: [],
     depositsSkippedStates: [],
     skippedInactiveOther: 0,
+    accountsSourceBreakdown: {
+      apiCards: 0,
+      apiAccounts: 0,
+      apiDeposits: 0,
+      domFallbackAdded: 0,
+      domFallbackPurged: 0,
+      opFallbackCreated: 0,
+      total: 0,
+    },
     perProductHistory: {
       apiTemplateCaptured: false,
       apiTemplatePageSize: null,
@@ -723,6 +736,7 @@ export async function runGpbPlaywright({
       apiFirstStatusField: null,
       apiFirstErrorCode: null,
       apiFirstErrorMessage: null,
+      apiStoppedEarlyReason: null,
       apiReturnedOps: 0,
       dropdownFound: false,
       attempted: 0,
@@ -730,6 +744,20 @@ export async function runGpbPlaywright({
       opsAttributed: 0,
       opsUnattributed: 0,
       dropdownOptionsCount: 0,
+      filterContainerFound: false,
+      filterContainerTag: null,
+      filterCheckboxCount: 0,
+      filterShowBtnFound: false,
+      filterShowBtnClicked: 0,
+      filterResetClicked: 0,
+      filterClickedCount: 0,
+      filterCheckedVerifiedCount: 0,
+      filterOptNotVisibleCount: 0,
+      filterApiResponsesReceived: 0,
+      filterApiErrorResponsesReceived: 0,
+      filterOpsAttributedDelta: 0,
+      filterElapsedMs: 0,
+      filterPerProduct: [],
     },
   };
   const rawOperations = [];
@@ -740,6 +768,8 @@ export async function runGpbPlaywright({
   const redirectChain = [];
   let activeFilterAccount = null;
   let lastOpsResponseAt = 0;
+  let opsResponseCount = 0;
+  let opsErrorResponseCount = 0;
   let blockedThirdParty = 0;
   let mainNavStatus = null;
   let mainNavHeaders = {};
@@ -754,6 +784,8 @@ export async function runGpbPlaywright({
   let dateWindowInfo = null;
   let reusedWarmBrowser = false;
   let restoredSessionSnapshot = false;
+  let sessionRestoreDetail = null;
+  let authRedirectDetail = null;
   let shouldKeepWarm = false;
   const authStepsDone = [];
 
@@ -875,6 +907,9 @@ export async function runGpbPlaywright({
         reusedWarmBrowser,
         restoredSessionSnapshot,
         keptWarm: shouldKeepWarm,
+        entryUrlReason,
+        restoreDetail: sessionRestoreDetail,
+        authRedirectDetail,
         ...getGpbSessionInfo(config),
       },
       extractStats,
@@ -974,12 +1009,57 @@ export async function runGpbPlaywright({
       // Восстанавливаем зашифрованный снимок cookies + localStorage + sessionStorage (переживает перезапуск/обновление аддона)
       const savedSnapshot = loadEncryptedGpbSession(config, logger);
       if (savedSnapshot) {
-        if (Array.isArray(savedSnapshot.cookies) && savedSnapshot.cookies.length > 0) {
-          await context.addCookies(savedSnapshot.cookies).catch((err) => {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const savedAtMs = savedSnapshot.savedAt ? Date.parse(savedSnapshot.savedAt) : NaN;
+        const savedAgeMinutes = Number.isFinite(savedAtMs)
+          ? Math.max(0, Math.round((Date.now() - savedAtMs) / 60_000))
+          : null;
+        const rawCookies = Array.isArray(savedSnapshot.cookies) ? savedSnapshot.cookies : [];
+        let snapshotExpiredSkipped = 0;
+        let snapshotAuthCookies = 0;
+        let snapshotOmniCookies = 0;
+        const cookiesToRestore = [];
+        for (const c of rawCookies) {
+          if (!c || typeof c !== 'object') continue;
+          const domain = String(c.domain || '').toLowerCase();
+          const exp = Number(c.expires);
+          if (Number.isFinite(exp) && exp > 0 && exp < nowSec) {
+            snapshotExpiredSkipped += 1;
+            continue;
+          }
+          if (domain.includes('auth.online.gpb.ru')) snapshotAuthCookies += 1;
+          if (domain.includes('omni.online.gpb.ru')) snapshotOmniCookies += 1;
+          cookiesToRestore.push(c);
+        }
+        let addCookiesError = null;
+        if (cookiesToRestore.length > 0) {
+          await context.addCookies(cookiesToRestore).catch((err) => {
+            addCookiesError = String(err?.message || err).slice(0, 120);
             logger.warn('gpb', `Часть cookies не восстановилась: ${err.message}`);
           });
         }
+        const cookiesAfterRestoreCount = (await context.cookies().catch(() => [])).length;
         const origins = savedSnapshot.origins || {};
+        const snapshotOriginsHosts = Object.keys(origins)
+          .map((o) => {
+            try {
+              return new URL(o).hostname;
+            } catch {
+              return '';
+            }
+          })
+          .filter(Boolean)
+          .slice(0, 10);
+        let snapshotLocalStorageKeys = 0;
+        let snapshotSessionStorageKeys = 0;
+        for (const entry of Object.values(origins)) {
+          if (entry?.localStorage && typeof entry.localStorage === 'object') {
+            snapshotLocalStorageKeys += Object.keys(entry.localStorage).length;
+          }
+          if (entry?.sessionStorage && typeof entry.sessionStorage === 'object') {
+            snapshotSessionStorageKeys += Object.keys(entry.sessionStorage).length;
+          }
+        }
         if (Object.keys(origins).length > 0) {
           await context.addInitScript((originMap) => {
             try {
@@ -1007,9 +1087,22 @@ export async function runGpbPlaywright({
           }, origins);
         }
         restoredSessionSnapshot = true;
+        sessionRestoreDetail = {
+          entryUrlReason,
+          savedAgeMinutes,
+          snapshotCookiesTotal: rawCookies.length,
+          snapshotExpiredSkipped,
+          cookiesAfterRestoreCount,
+          snapshotAuthCookies,
+          snapshotOmniCookies,
+          snapshotOriginsHosts,
+          snapshotLocalStorageKeys,
+          snapshotSessionStorageKeys,
+          addCookiesError,
+        };
         logger.info(
           'gpb',
-          `Восстановлена зашифрованная сессия ГПБ от ${String(savedSnapshot.savedAt || '').slice(0, 19).replace('T', ' ')} (cookies=${(savedSnapshot.cookies || []).length})`
+          `Восстановлена зашифрованная сессия ГПБ от ${String(savedSnapshot.savedAt || '').slice(0, 19).replace('T', ' ')} (возраст=${savedAgeMinutes ?? '?'} мин, cookies=${cookiesAfterRestoreCount}/${rawCookies.length}, истекших=${snapshotExpiredSkipped}, auth=${snapshotAuthCookies}, omni=${snapshotOmniCookies}, ls=${snapshotLocalStorageKeys}, ss=${snapshotSessionStorageKeys}, entry=${entryUrlReason})`
         );
       }
 
@@ -1150,7 +1243,9 @@ export async function runGpbPlaywright({
             schemaSamples[pathHint] = extractSchemaSample(json, 5);
           }
           if (endpointKind === 'operations') {
-            lastOpsResponseAt = Date.now();
+            if (respHasError) {
+              opsErrorResponseCount += 1;
+            }
             const reqObj = response.request();
             const reqKey = `REQ:${pathHint}`;
             let postJson = null;
@@ -1170,8 +1265,7 @@ export async function runGpbPlaywright({
             }
             // Сохраняем шаблон POST /operation/list/main строго в памяти для прямых запросов по каждому продукту
             // (только если ответ банка не содержит логической ошибки)
-            const respIsOk =
-              !json.error && String(json.status || '').toLowerCase() !== 'error';
+            const respIsOk = !respHasError;
             if (
               !opsReqTemplate &&
               respIsOk &&
@@ -1214,7 +1308,8 @@ export async function runGpbPlaywright({
               config,
               endpointKind,
               extractStats,
-              extIdsByBankAccountId
+              extIdsByBankAccountId,
+              domFallbackIds
             );
           }
           if (endpointKind === 'operations' || endpointKind === 'generic') {
@@ -1223,8 +1318,13 @@ export async function runGpbPlaywright({
               rawOperations,
               accountsMap,
               config,
-              activeFilterAccount
+              activeFilterAccount,
+              extractStats
             );
+            if (endpointKind === 'operations' && !respHasError) {
+              lastOpsResponseAt = Date.now();
+              opsResponseCount += 1;
+            }
           }
         }
       } catch {
@@ -1443,6 +1543,22 @@ export async function runGpbPlaywright({
 
       if (!interactive) {
         diagnosis = 'LOGIN_REQUIRED';
+        authRedirectDetail = {
+          screenKind: kind,
+          elapsedMs: Date.now() - runStartedAt,
+          mainNavStatus,
+          entryUrlReason,
+          reusedWarmBrowser,
+          restoredSessionSnapshot,
+          savedAgeMinutes: sessionRestoreDetail?.savedAgeMinutes ?? null,
+          hadAuthCookies: (sessionRestoreDetail?.snapshotAuthCookies ?? 0) > 0,
+          hadOmniCookies: (sessionRestoreDetail?.snapshotOmniCookies ?? 0) > 0,
+          cookiesAfterRestoreCount: sessionRestoreDetail?.cookiesAfterRestoreCount ?? 0,
+        };
+        logger.warn(
+          'gpb',
+          `Неавторизованный редирект на экран «${kind}» через ${authRedirectDetail.elapsedMs}мс (entry=${entryUrlReason}, возраст_снимка=${authRedirectDetail.savedAgeMinutes ?? '?'}мин, cookies=${authRedirectDetail.cookiesAfterRestoreCount}, auth_cookie=${authRedirectDetail.hadAuthCookies ? 'да' : 'нет'}, omni_cookie=${authRedirectDetail.hadOmniCookies ? 'да' : 'нет'})`
+        );
         fatalError =
           kind === 'access_code' && validPin
             ? 'Сохранённый код доступа не принят банком — автозапуск приостановлен, выполните вход вручную.'
@@ -1594,7 +1710,16 @@ export async function runGpbPlaywright({
     }
 
     if (accountsMap.size === 0 && !postAuthState.isLoginUrl) {
-      await scrapeProductsDomFallback(page, accountsMap, config);
+      // Дополнительно ждём до 4 секунд прихода JSON-ответов card/list и deposit/list,
+      // чтобы не создавать дубли из DOM до ответа API банка
+      const apiWaitEnd = Date.now() + 4000;
+      while (Date.now() < apiWaitEnd && accountsMap.size === 0) {
+        await page.waitForTimeout(400);
+      }
+    }
+
+    if (accountsMap.size === 0 && !postAuthState.isLoginUrl) {
+      await scrapeProductsDomFallback(page, accountsMap, config, domFallbackIds, extractStats);
     }
 
     let usedDomFallback = false;
@@ -1612,6 +1737,22 @@ export async function runGpbPlaywright({
         await page.waitForTimeout(1100 + Math.floor(Math.random() * 500));
       }
 
+      // Если во время загрузки истории подошли реальные JSON-ответы продуктов —
+      // дополнительно очищаем любые временные записи из DOM fallback
+      if (
+        domFallbackIds.size > 0 &&
+        (extractStats.accountsSourceBreakdown.apiCards > 0 ||
+          extractStats.accountsSourceBreakdown.apiAccounts > 0 ||
+          extractStats.accountsSourceBreakdown.apiDeposits > 0)
+      ) {
+        for (const oldId of domFallbackIds) {
+          if (accountsMap.delete(oldId)) {
+            extractStats.accountsSourceBreakdown.domFallbackPurged += 1;
+          }
+        }
+        domFallbackIds.clear();
+      }
+
       if (rawOperations.length === 0) {
         usedDomFallback = true;
         logger.warn('gpb', 'JSON-операции не перехвачены — запуск DOM fallback (historyCell)');
@@ -1620,12 +1761,22 @@ export async function runGpbPlaywright({
       }
 
       // Если единый список операций ГПБ не содержит ID счёта/карты —
-      // сначала выполняем точные прямые POST-запросы /operation/list/main с extIds: [один продукт],
-      // и только при их отсутствии/сбое откатываемся к DOM-фильтру «Карты и счета».
+      // пробуем прямой POST /operation/list/main (если сервер принимает шаблон без anti-replay),
+      // а при badRequest / ошибке сразу переходим к точному DOM-фильтру «Карты и счета»,
+      // где сам фронтенд ГПБ подписывает каждый запрос свежими заголовками.
       const unattributedBefore = rawOperations.filter((o) => !o.accountAttributed).length;
       if (!usedDomFallback && accountsMap.size > 1 && unattributedBefore > 0) {
+        const seenAccIds = new Set();
         const readableAccounts = [...accountsMap.values()]
-          .filter((a) => isReadableName(a.bankName))
+          .filter((a) => {
+            if (!isReadableName(a.bankName) || seenAccIds.has(a.bankAccountId)) return false;
+            seenAccIds.add(a.bankAccountId);
+            return true;
+          })
+          .sort((a, b) => {
+            const rank = (x) => (x.kind === 'card' || x.kind === 'credit' ? 0 : 1);
+            return rank(a) - rank(b);
+          })
           .slice(0, 15);
         if (opsReqTemplate && extIdsByBankAccountId.size > 0) {
           await collectPerProductHistoryViaApi({
@@ -1647,7 +1798,10 @@ export async function runGpbPlaywright({
             setActiveAccount: (acc) => {
               activeFilterAccount = acc;
             },
-            getLastOpsResponseAt: () => lastOpsResponseAt,
+            getOpsResponseCount: () => opsResponseCount,
+            getOpsErrorResponseCount: () => opsErrorResponseCount,
+            getAttributedCount: () => rawOperations.filter((o) => o.accountAttributed).length,
+            saveFilterScreenshot: (tag) => saveScreenshot(tag),
             stats: extractStats.perProductHistory,
             logger,
           });
@@ -1661,6 +1815,13 @@ export async function runGpbPlaywright({
       extractStats.perProductHistory.opsUnattributed = rawOperations.filter(
         (o) => !o.accountAttributed
       ).length;
+      if (extractStats.perProductHistory.dropdownFound) {
+        const pph = extractStats.perProductHistory;
+        logger.info(
+          'gpb',
+          `Итог DOM-фильтра: контейнер=${pph.filterContainerFound ? pph.filterContainerTag || 'да' : 'нет'}, чекбоксов=${pph.filterCheckboxCount}, сопоставлено=${pph.matched}, кликов=${pph.filterClickedCount}, проверено=${pph.filterCheckedVerifiedCount}, «Показать»=${pph.filterShowBtnClicked}, ответов_API=${pph.filterApiResponsesReceived} (ошибок=${pph.filterApiErrorResponsesReceived}), привязано=${pph.opsAttributed}/${pph.opsAttributed + pph.opsUnattributed} (+${pph.filterOpsAttributedDelta}), время=${pph.filterElapsedMs}мс`
+        );
+      }
     }
 
     // Применяем фильтр периода синхронизации (lookbackDays)
@@ -1693,6 +1854,7 @@ export async function runGpbPlaywright({
     await saveScreenshot(dumpOnly ? 'dump' : 'complete');
 
     const discoveredAccounts = [...accountsMap.values()].filter((a) => isReadableName(a.bankName));
+    extractStats.accountsSourceBreakdown.total = discoveredAccounts.length;
     if (discoveredAccounts.length > 0 || finalOperations.length > 0) {
       diagnosis = 'OK';
     } else if (diagnosis !== 'LOGIN_REQUIRED') {
@@ -1739,9 +1901,10 @@ export async function runGpbPlaywright({
       );
     }
 
+    const asb = extractStats.accountsSourceBreakdown;
     logger.info(
       'gpb',
-      `Сессия завершена: статус=${mainNavStatus ?? '?'}, диагноз=${diagnosis}, счетов/карт=${discoveredAccounts.length} (акт. карт=${extractStats.cardsActive}/${extractStats.cardsSeen}, отсеяно неакт/истек=${extractStats.cardsSkippedInactive + extractStats.cardsSkippedExpired}, счетов=${extractStats.accountsActive}, вкладов=${extractStats.depositsActive}), операций=${finalOperations.length} (период=${lookbackDays} дн.), тёплая сессия=${shouldKeepWarm ? 'да' : 'нет'}`
+      `Сессия завершена: статус=${mainNavStatus ?? '?'}, диагноз=${diagnosis}, счетов/карт=${discoveredAccounts.length} (API: карт=${asb.apiCards}, счетов=${asb.apiAccounts}, вкладов=${asb.apiDeposits}; DOM-fallback: +${asb.domFallbackAdded}/-${asb.domFallbackPurged}; op-fallback=+${asb.opFallbackCreated}; отсеяно неакт/истек=${extractStats.cardsSkippedInactive + extractStats.cardsSkippedExpired}), операций=${finalOperations.length} (привязано=${extractStats.perProductHistory.opsAttributed}/${extractStats.perProductHistory.opsAttributed + extractStats.perProductHistory.opsUnattributed}, период=${lookbackDays} дн.), тёплая сессия=${shouldKeepWarm ? 'да' : 'нет'}`
     );
 
     return {
@@ -2187,7 +2350,8 @@ export function extractAccountsFromPayload(
   config,
   endpointKind = 'generic',
   extractStats = null,
-  extIdMap = null
+  extIdMap = null,
+  domFallbackIds = null
 ) {
   if (endpointKind === 'ignore' || endpointKind === 'operations') return;
   const candidates = [];
@@ -2354,6 +2518,16 @@ export function extractAccountsFromPayload(
   };
   walk(payload);
 
+  if (candidates.length > 0 && domFallbackIds && domFallbackIds.size > 0) {
+    // Как только пришли реальные данные от API банка — удаляем временные записи DOM fallback
+    for (const oldId of domFallbackIds) {
+      if (accountsMap.delete(oldId) && extractStats?.accountsSourceBreakdown) {
+        extractStats.accountsSourceBreakdown.domFallbackPurged += 1;
+      }
+    }
+    domFallbackIds.clear();
+  }
+
   for (const { node, rawName, balObj, balanceVal, hasBalance, last4, rawId } of candidates) {
     const rawType =
       pickText(node.type) ||
@@ -2379,9 +2553,17 @@ export function extractAccountsFromPayload(
     if (!isReadableName(bankName)) continue;
 
     const bankAccountId = buildBankAccountId(rawId, kind, last4, bankName);
-    if (endpointKind === 'cards' && !accountsMap.has(bankAccountId)) bump('cardsActive');
-    else if (endpointKind === 'accounts' && !accountsMap.has(bankAccountId)) bump('accountsActive');
-    else if (endpointKind === 'deposits' && !accountsMap.has(bankAccountId)) bump('depositsActive');
+    const isNewEntry = !accountsMap.has(bankAccountId);
+    if (endpointKind === 'cards' && isNewEntry) {
+      bump('cardsActive');
+      if (extractStats?.accountsSourceBreakdown) extractStats.accountsSourceBreakdown.apiCards += 1;
+    } else if (endpointKind === 'accounts' && isNewEntry) {
+      bump('accountsActive');
+      if (extractStats?.accountsSourceBreakdown) extractStats.accountsSourceBreakdown.apiAccounts += 1;
+    } else if (endpointKind === 'deposits' && isNewEntry) {
+      bump('depositsActive');
+      if (extractStats?.accountsSourceBreakdown) extractStats.accountsSourceBreakdown.apiDeposits += 1;
+    }
 
     const rawExtId = pickText(node.extId);
     if (extIdMap && rawExtId) {
@@ -2424,7 +2606,13 @@ export function extractAccountsFromPayload(
   }
 }
 
-function matchAccountForOperation(node, accountsMap, config, forcedAccount = null) {
+function matchAccountForOperation(
+  node,
+  accountsMap,
+  config,
+  forcedAccount = null,
+  extractStats = null
+) {
   const opAccId =
     node.accountId ||
     node.accountExtId ||
@@ -2496,6 +2684,9 @@ function matchAccountForOperation(node, accountsMap, config, forcedAccount = nul
       enabled: true,
     };
     accountsMap.set(bankAccountId, created);
+    if (extractStats?.accountsSourceBreakdown) {
+      extractStats.accountsSourceBreakdown.opFallbackCreated += 1;
+    }
     return { acc: created, attributed: true };
   }
 
@@ -2528,7 +2719,8 @@ export function extractOperationsFromPayload(
   outList,
   accountsMap,
   config,
-  forcedAccount = null
+  forcedAccount = null,
+  extractStats = null
 ) {
   const existingByKey = new Map();
   for (const existing of outList) {
@@ -2607,7 +2799,8 @@ export function extractOperationsFromPayload(
         node,
         accountsMap,
         config,
-        forcedAccount
+        forcedAccount,
+        extractStats
       );
       const currency = extractCurrency(
         typeof amountCandidate === 'object' && amountCandidate ? amountCandidate : node,
@@ -2834,13 +3027,24 @@ export async function collectPerProductHistoryViaApi({
           }
         }
         if (res?.status === 401 || res?.status === 403) {
+          stats.apiStoppedEarlyReason = `http_${res.status}`;
           logger?.warn(
             'gpb',
             `Прямой запрос истории API остановлен (HTTP ${res.status}) — переход к безопасному завершению`
           );
           return;
         }
+        const errCodeLower = String(stats.apiFirstErrorCode || '').toLowerCase();
+        if (stats.apiSucceeded === 0 && errCodeLower === 'badrequest') {
+          stats.apiStoppedEarlyReason = 'badRequest';
+          logger?.warn(
+            'gpb',
+            'API v3 отклонил прямой повтор (badRequest — вероятно, одноразовые заголовки x-gib-*): мгновенная остановка и переход к DOM-фильтру «Карты и счета»'
+          );
+          return;
+        }
         if (stats.apiSucceeded === 0 && stats.apiFailed >= 3) {
+          stats.apiStoppedEarlyReason = 'consecutive_failures';
           logger?.warn(
             'gpb',
             `API v3 вернул ошибку (${stats.apiFirstErrorCode || stats.apiFirstStatusField || `HTTP ${stats.apiLastStatus}`}) на ${stats.apiFailed} запросах подряд — остановка прямых повторов и переход к DOM-фильтру`
@@ -2874,190 +3078,424 @@ export async function collectPerProductHistoryViaApi({
   }
 }
 
-async function collectPerProductHistoryViaFilter({
+export async function collectPerProductHistoryViaFilter({
   page,
   accounts,
   setActiveAccount,
-  getLastOpsResponseAt,
+  getOpsResponseCount,
+  getOpsErrorResponseCount = () => 0,
+  getAttributedCount = () => 0,
+  saveFilterScreenshot = null,
   stats,
   logger,
 }) {
+  const startedAt = Date.now();
+  const baseAttributed = getAttributedCount();
+  const cleanupAttrs = () =>
+    page
+      .evaluate(() => {
+        for (const el of document.querySelectorAll(
+          '[data-zb-filter-cb], [data-zb-filter-row], [data-zb-filter-show], [data-zb-filter-reset]'
+        )) {
+          el.removeAttribute('data-zb-filter-cb');
+          el.removeAttribute('data-zb-filter-row');
+          el.removeAttribute('data-zb-filter-show');
+          el.removeAttribute('data-zb-filter-reset');
+        }
+      })
+      .catch(() => {});
+
   try {
     const filterBtn = page
-      .locator(
-        'button:has-text("Карты и счета"), [role="button"]:has-text("Карты и счета")'
-      )
+      .locator('button:has-text("Карты и счета"), [role="button"]:has-text("Карты и счета")')
       .first();
     if (!(await filterBtn.isVisible().catch(() => false))) {
       return;
     }
     stats.dropdownFound = true;
-    await filterBtn.click({ timeout: 5000 }).catch(() => {});
-    await page.waitForTimeout(700);
 
-    const readVisibleOptions = () =>
+    // Универсальный поиск активной панели фильтра без привязки к обфусцированным классам styled-components:
+    // поднимаемся от точной кнопки «Показать»/«Применить»/«Готово» (НЕ «Показать все») до наименьшего
+    // контейнера с видимыми input[type="checkbox"] (или общим предком чекбоксов).
+    const inspectAndTagDropdown = () =>
       page
         .evaluate(() => {
-          const popovers = [
-            ...document.querySelectorAll(
-              '[role="dialog"], [role="listbox"], [role="menu"], [data-testid*="filter"], [data-testid*="popover"], [class*="popover"], [class*="dropdown"], [class*="modal"]'
-            ),
-          ].filter((el) => {
-            const r = el.getBoundingClientRect();
-            return r.width > 120 && r.height > 60;
-          });
-          const root = popovers[popovers.length - 1] || document.body;
-          const items = [
-            ...root.querySelectorAll('label, [role="option"], [role="checkbox"], li, button'),
-          ];
-          const seen = new Set();
-          const out = [];
-          for (const el of items) {
-            const r = el.getBoundingClientRect();
-            if (r.width === 0 || r.height === 0) continue;
-            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
-            if (!txt || txt.length < 3 || txt.length > 140) continue;
-            if (/^(применить|показать|готово|сбросить|отмена|закрыть|карты и счета)$/i.test(txt)) {
-              continue;
-            }
-            if (seen.has(txt)) continue;
-            seen.add(txt);
-            out.push(txt);
+          for (const el of document.querySelectorAll(
+            '[data-zb-filter-cb], [data-zb-filter-row], [data-zb-filter-show], [data-zb-filter-reset]'
+          )) {
+            el.removeAttribute('data-zb-filter-cb');
+            el.removeAttribute('data-zb-filter-row');
+            el.removeAttribute('data-zb-filter-show');
+            el.removeAttribute('data-zb-filter-reset');
           }
-          return out.slice(0, 60);
-        })
-        .catch(() => []);
 
-    const options = await readVisibleOptions();
-    stats.dropdownOptionsCount = options.length;
-    if (options.length === 0) {
+          const isElVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+
+          const isCheckboxVisiblyRepresented = (cb) => {
+            if (isElVisible(cb)) return true;
+            let cur = cb.parentElement;
+            for (let d = 0; d < 3 && cur; d += 1) {
+              if (isElVisible(cur)) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          };
+
+          const findVisibleCheckboxesIn = (root) => {
+            const raw = [...root.querySelectorAll('input[type="checkbox"], [role="checkbox"]')];
+            return raw.filter(isCheckboxVisiblyRepresented);
+          };
+
+          const buttons = [...document.querySelectorAll('button, [role="button"]')];
+          const showButtons = buttons.filter((b) => {
+            if (!isElVisible(b)) return false;
+            const txt = (b.textContent || '').replace(/\s+/g, ' ').trim();
+            return /^(показать|применить|готово)$/i.test(txt);
+          });
+
+          let container = null;
+          let showBtn = null;
+
+          for (const candidateBtn of showButtons) {
+            let cur = candidateBtn.parentElement;
+            for (let depth = 0; depth < 8 && cur && cur !== document.body && cur !== document.documentElement; depth += 1) {
+              const cbs = findVisibleCheckboxesIn(cur);
+              if (cbs.length >= 1) {
+                container = cur;
+                showBtn = candidateBtn;
+                break;
+              }
+              cur = cur.parentElement;
+            }
+            if (container) break;
+          }
+
+          if (!container) {
+            const allCbs = findVisibleCheckboxesIn(document);
+            if (allCbs.length >= 1) {
+              // Находим наименьшего общего предка первых видимых чекбоксов (не body)
+              let cur = allCbs[0].parentElement;
+              for (let depth = 0; depth < 8 && cur && cur !== document.body && cur !== document.documentElement; depth += 1) {
+                const inside = findVisibleCheckboxesIn(cur);
+                if (inside.length >= Math.min(allCbs.length, 2)) {
+                  container = cur;
+                  break;
+                }
+                cur = cur.parentElement;
+              }
+            }
+          }
+
+          if (!container) {
+            return {
+              containerFound: false,
+              containerTag: null,
+              showBtnFound: Boolean(showButtons.length),
+              resetBtnFound: false,
+              checkboxCount: 0,
+              options: [],
+            };
+          }
+
+          if (!showBtn && showButtons.length > 0) {
+            showBtn = showButtons.find((b) => container.contains(b)) || showButtons[0];
+          }
+          if (showBtn) {
+            showBtn.setAttribute('data-zb-filter-show', '1');
+          }
+
+          const resetBtn = [...container.querySelectorAll('button, [role="button"]')].find((b) => {
+            if (!isElVisible(b)) return false;
+            const txt = (b.textContent || '').replace(/\s+/g, ' ').trim();
+            return /^(сбросить|очистить)$/i.test(txt);
+          });
+          if (resetBtn) {
+            resetBtn.setAttribute('data-zb-filter-reset', '1');
+          }
+
+          const cbs = findVisibleCheckboxesIn(container);
+          const options = [];
+          cbs.forEach((cb, idx) => {
+            cb.setAttribute('data-zb-filter-cb', String(idx));
+            let row = cb.closest('label') || cb.parentElement;
+            let bestRow = row;
+            let cur = row;
+            for (let depth = 0; depth < 4 && cur && cur !== container; depth += 1) {
+              const nestedCount = cur.querySelectorAll('input[type="checkbox"], [role="checkbox"]').length;
+              if (nestedCount > 1) break;
+              const txt = (cur.textContent || '').replace(/\s+/g, ' ').trim();
+              if (txt.length >= 3 && txt.length <= 160) {
+                bestRow = cur;
+                if (/\d{4}|сч[её]т|карт|вклад|копилк|накоп/i.test(txt)) {
+                  break;
+                }
+              }
+              cur = cur.parentElement;
+            }
+            if (bestRow) {
+              bestRow.setAttribute('data-zb-filter-row', String(idx));
+            }
+            const labelText = (bestRow?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+            const checked =
+              cb.tagName === 'INPUT'
+                ? Boolean(cb.checked)
+                : cb.getAttribute('aria-checked') === 'true';
+            options.push({ idx, text: labelText, checked });
+          });
+
+          return {
+            containerFound: true,
+            containerTag: String(container.tagName || '').toLowerCase(),
+            showBtnFound: Boolean(showBtn),
+            resetBtnFound: Boolean(resetBtn),
+            checkboxCount: cbs.length,
+            options,
+          };
+        })
+        .catch(() => ({
+          containerFound: false,
+          containerTag: null,
+          showBtnFound: false,
+          resetBtnFound: false,
+          checkboxCount: 0,
+          options: [],
+        }));
+
+    const openAndInspect = async () => {
+      let info = await inspectAndTagDropdown();
+      if (info.containerFound && info.checkboxCount > 0) {
+        return info;
+      }
+      await filterBtn.click({ timeout: 5000 }).catch(() => {});
+      const deadline = Date.now() + 2600;
+      while (Date.now() < deadline) {
+        await page.waitForTimeout(250);
+        info = await inspectAndTagDropdown();
+        if (info.containerFound && info.checkboxCount > 0) {
+          return info;
+        }
+      }
+      return info;
+    };
+
+    const initialInfo = await openAndInspect();
+    stats.filterContainerFound = initialInfo.containerFound;
+    stats.filterContainerTag = initialInfo.containerTag;
+    stats.filterCheckboxCount = initialInfo.checkboxCount;
+    stats.filterShowBtnFound = initialInfo.showBtnFound;
+    stats.dropdownOptionsCount = initialInfo.options.length;
+
+    if (!initialInfo.containerFound || initialInfo.checkboxCount === 0) {
+      if (typeof saveFilterScreenshot === 'function') {
+        await saveFilterScreenshot('filter_no_container');
+      }
       await page.keyboard.press('Escape').catch(() => {});
+      stats.filterElapsedMs = Date.now() - startedAt;
       return;
     }
 
-    const matchOptionForAccount = (acc) => {
+    const matchOption = (acc, opts) => {
       const last4 = String(acc.last4 || '').trim();
       const cleanName = String(acc.bankName || '')
         .replace(/•+\s*\d{4}/g, '')
         .replace(/\([A-Z]{3}\)/g, '')
+        .replace(/\(\d+\)\s*$/, '')
         .trim()
         .toLowerCase();
       if (last4 && (acc.kind === 'card' || acc.kind === 'credit')) {
-        const hit = options.find((opt) => opt.includes(last4));
-        if (hit) return hit;
+        const hit = opts.find((opt) => opt.text.includes(last4));
+        if (hit) return { opt: hit, matchedBy: 'last4' };
       }
       if (cleanName.length >= 4) {
-        const hit = options.find((opt) => opt.toLowerCase().includes(cleanName));
-        if (hit) return hit;
+        const hit = opts.find((opt) => opt.text.toLowerCase().includes(cleanName));
+        if (hit) return { opt: hit, matchedBy: 'name' };
       }
-      return '';
+      return { opt: null, matchedBy: null };
     };
 
     const matchedPairs = [];
+    const usedOptionIdx = new Set();
     for (const acc of accounts) {
-      const optionText = matchOptionForAccount(acc);
-      if (optionText) {
-        matchedPairs.push({ acc, optionText });
+      const { opt, matchedBy } = matchOption(acc, initialInfo.options);
+      if (opt && !usedOptionIdx.has(opt.idx)) {
+        usedOptionIdx.add(opt.idx);
+        matchedPairs.push({ acc, optionText: opt.text, matchedBy });
       }
     }
     stats.matched = matchedPairs.length;
 
     if (matchedPairs.length === 0) {
+      if (typeof saveFilterScreenshot === 'function') {
+        await saveFilterScreenshot('filter_no_match');
+      }
       await page.keyboard.press('Escape').catch(() => {});
+      stats.filterElapsedMs = Date.now() - startedAt;
       return;
     }
 
     logger?.info(
       'gpb',
-      `Привязка операций по продуктам: сопоставлено ${matchedPairs.length} из ${accounts.length} в фильтре «Карты и счета»`
+      `DOM-фильтр «Карты и счета»: найден контейнер <${initialInfo.containerTag}> (чекбоксов=${initialInfo.checkboxCount}, кнопка «Показать»=${initialInfo.showBtnFound ? 'да' : 'нет'}), сопоставлено ${matchedPairs.length} из ${accounts.length}`
     );
 
-    const applyFilterIfButtonVisible = async () => {
-      const applyBtn = page
-        .locator(
-          'button:has-text("Применить"), button:has-text("Показать"), button:has-text("Готово")'
-        )
-        .first();
-      if (await applyBtn.isVisible().catch(() => false)) {
-        await applyBtn.click().catch(() => {});
-        return true;
-      }
-      return false;
-    };
-
-    const clickResetIfVisible = async () => {
-      const resetBtn = page
-        .locator('button:has-text("Сбросить"), button:has-text("Все счета"), button:has-text("Выбрать все")')
-        .first();
-      if (await resetBtn.isVisible().catch(() => false)) {
-        await resetBtn.click().catch(() => {});
-        await page.waitForTimeout(300);
-        return true;
-      }
-      return false;
-    };
-
-    const ensureDropdownOpen = async () => {
-      const isOpen = (await readVisibleOptions()).length > 0;
-      if (!isOpen) {
-        await filterBtn.click({ timeout: 4000 }).catch(() => {});
-        await page.waitForTimeout(500);
-      }
-    };
-
-    const findOptionLocator = (text) =>
+    const isCbChecked = (idx) =>
       page
-        .locator(
-          `[role="dialog"] label:has-text(${JSON.stringify(text.slice(0, 32))}), [role="listbox"] [role="option"]:has-text(${JSON.stringify(text.slice(0, 32))}), [class*="popover"] label:has-text(${JSON.stringify(text.slice(0, 32))}), [class*="dropdown"] label:has-text(${JSON.stringify(text.slice(0, 32))}), [role="dialog"] button:has-text(${JSON.stringify(text.slice(0, 32))})`
-        )
-        .first();
+        .evaluate((targetIdx) => {
+          const el = document.querySelector(`[data-zb-filter-cb="${targetIdx}"]`);
+          if (!el) return false;
+          return el.tagName === 'INPUT'
+            ? Boolean(el.checked)
+            : el.getAttribute('aria-checked') === 'true';
+        }, idx)
+        .catch(() => false);
 
-    for (const { acc, optionText } of matchedPairs) {
+    const toggleCbByIdx = async (idx) => {
+      const cbLoc = page.locator(`[data-zb-filter-cb="${idx}"]`).first();
+      const rowLoc = page.locator(`[data-zb-filter-row="${idx}"]`).first();
+      const before = await isCbChecked(idx);
+      const cbVisible = await cbLoc.isVisible().catch(() => false);
+      const rowVisible = await rowLoc.isVisible().catch(() => false);
+      if (!cbVisible && !rowVisible) {
+        return { clicked: false, checked: before, skipReason: 'not_visible' };
+      }
+      if (cbVisible) {
+        await cbLoc.click({ force: true, timeout: 3000 }).catch(() => {});
+      } else {
+        await rowLoc.click({ timeout: 3000 }).catch(() => {});
+      }
+      await page.waitForTimeout(180);
+      let after = await isCbChecked(idx);
+      if (after === before && rowVisible && cbVisible) {
+        await rowLoc.click({ timeout: 3000 }).catch(() => {});
+        await page.waitForTimeout(180);
+        after = await isCbChecked(idx);
+      }
+      return { clicked: true, checked: after, skipReason: null };
+    };
+
+    const uncheckAllChecked = async (opts) => {
+      for (const opt of opts) {
+        if (await isCbChecked(opt.idx)) {
+          await toggleCbByIdx(opt.idx);
+        }
+      }
+    };
+
+    for (const { acc, matchedBy } of matchedPairs) {
+      const stepStart = Date.now();
       stats.attempted += 1;
-      await ensureDropdownOpen();
-      await clickResetIfVisible();
-      const optLoc = findOptionLocator(optionText);
-      if (!(await optLoc.isVisible().catch(() => false))) {
+      const stepTrace = {
+        kind: acc.kind || 'unknown',
+        hasLast4: Boolean(acc.last4),
+        matchedBy,
+        checkedOk: false,
+        showClicked: false,
+        apiRespDelta: 0,
+        apiErrDelta: 0,
+        attrDelta: 0,
+        elapsedMs: 0,
+        skipReason: null,
+      };
+
+      const curInfo = await openAndInspect();
+      if (!curInfo.containerFound || curInfo.checkboxCount === 0) {
+        stepTrace.skipReason = 'dropdown_closed';
+        stepTrace.elapsedMs = Date.now() - stepStart;
+        stats.filterPerProduct.push(stepTrace);
         continue;
       }
-      const beforeTs = getLastOpsResponseAt();
-      setActiveAccount(acc);
-      const innerCheckbox = optLoc.locator('input[type="checkbox"]').first();
-      if ((await innerCheckbox.count().catch(() => 0)) > 0) {
-        await innerCheckbox.click({ force: true, timeout: 3000 }).catch(() => optLoc.click({ timeout: 4000 }).catch(() => {}));
-      } else {
-        await optLoc.click({ timeout: 4000 }).catch(() => {});
-      }
-      await page.waitForTimeout(350);
-      await applyFilterIfButtonVisible();
 
-      const waitEnd = Date.now() + 3800;
+      if (curInfo.resetBtnFound) {
+        const resetLoc = page.locator('[data-zb-filter-reset="1"]').first();
+        if (await resetLoc.isVisible().catch(() => false)) {
+          await resetLoc.click({ timeout: 2500 }).catch(() => {});
+          stats.filterResetClicked += 1;
+          await page.waitForTimeout(250);
+        }
+      } else {
+        await uncheckAllChecked(curInfo.options);
+      }
+
+      const freshInfo = await inspectAndTagDropdown();
+      const { opt: targetOpt } = matchOption(acc, freshInfo.options);
+      if (!targetOpt) {
+        stats.filterOptNotVisibleCount += 1;
+        stepTrace.skipReason = 'option_missing_after_reopen';
+        stepTrace.elapsedMs = Date.now() - stepStart;
+        stats.filterPerProduct.push(stepTrace);
+        continue;
+      }
+
+      const toggleRes = await toggleCbByIdx(targetOpt.idx);
+      if (!toggleRes.clicked) {
+        stats.filterOptNotVisibleCount += 1;
+        stepTrace.skipReason = toggleRes.skipReason || 'not_visible';
+        stepTrace.elapsedMs = Date.now() - stepStart;
+        stats.filterPerProduct.push(stepTrace);
+        continue;
+      }
+      stats.filterClickedCount += 1;
+      stepTrace.checkedOk = Boolean(toggleRes.checked);
+      if (toggleRes.checked) {
+        stats.filterCheckedVerifiedCount += 1;
+      }
+
+      const beforeResp = getOpsResponseCount();
+      const beforeErr = getOpsErrorResponseCount();
+      const beforeAttr = getAttributedCount();
+      setActiveAccount(acc);
+
+      const showLoc = page.locator('[data-zb-filter-show="1"]').first();
+      if (await showLoc.isVisible().catch(() => false)) {
+        await showLoc.click({ timeout: 3500 }).catch(() => {});
+        stats.filterShowBtnClicked += 1;
+        stepTrace.showClicked = true;
+      }
+
+      const waitEnd = Date.now() + 5000;
       while (Date.now() < waitEnd) {
-        if (getLastOpsResponseAt() > beforeTs) {
-          await page.waitForTimeout(450);
+        if (getOpsResponseCount() > beforeResp) {
+          await page.waitForTimeout(350);
           break;
         }
-        await page.waitForTimeout(250);
+        if (getOpsErrorResponseCount() > beforeErr) {
+          await page.waitForTimeout(250);
+          break;
+        }
+        await page.waitForTimeout(200);
       }
       setActiveAccount(null);
 
-      // Снимаем выбор, если кнопка фильтра осталась открытой
-      const stillVisible = await optLoc.isVisible().catch(() => false);
-      if (stillVisible) {
-        await optLoc.click({ timeout: 3000 }).catch(() => {});
-        await page.waitForTimeout(250);
-      }
+      stepTrace.apiRespDelta = getOpsResponseCount() - beforeResp;
+      stepTrace.apiErrDelta = getOpsErrorResponseCount() - beforeErr;
+      stepTrace.attrDelta = getAttributedCount() - beforeAttr;
+      stats.filterApiResponsesReceived += stepTrace.apiRespDelta;
+      stats.filterApiErrorResponsesReceived += stepTrace.apiErrDelta;
+      stepTrace.elapsedMs = Date.now() - stepStart;
+      stats.filterPerProduct.push(stepTrace);
     }
 
+    stats.filterOpsAttributedDelta = getAttributedCount() - baseAttributed;
+    if (stats.filterClickedCount === 0 && typeof saveFilterScreenshot === 'function') {
+      await saveFilterScreenshot('filter_zero_clicks');
+    }
     await page.keyboard.press('Escape').catch(() => {});
   } catch (err) {
     setActiveAccount(null);
     logger?.debug('gpb', `Фильтр «Карты и счета» пропущен: ${err.message}`);
+  } finally {
+    setActiveAccount(null);
+    await cleanupAttrs();
+    stats.filterElapsedMs = Date.now() - startedAt;
   }
 }
 
 const DOM_ACTION_WORDS_RE =
-  /(?<![а-яёa-z0-9])(?:пополнить|перевести|оплатить|подробнее|премиум|открыть|заблокировать|скрыть|показать|реквизиты|ещ[её])(?![а-яёa-z0-9])/gi;
+  /(?:пополнить|перевести|оплатить|подробнее|премиум|открыть|заблокировать|скрыть|показать|реквизиты)(?=(?:пополнить|перевести|оплатить|подробнее|премиум|открыть|заблокировать|скрыть|показать|реквизиты)|[^а-яёa-z0-9]|$)|(?<![а-яёa-z0-9])(?:пополнить|перевести|оплатить|подробнее|премиум|открыть|заблокировать|скрыть|показать|реквизиты|ещ[её])(?![а-яёa-z0-9])/gi;
 
 export function parseDomProductText(rawText) {
   const text = String(rawText || '').replace(/\s+/g, ' ').trim();
@@ -3078,6 +3516,7 @@ export function parseDomProductText(rawText) {
   let cleanedName = withoutMask
     .replace(balMatch[0], ' ')
     .replace(DOM_ACTION_WORDS_RE, ' ')
+    .replace(DOM_ACTION_WORDS_RE, ' ')
     .replace(/[•·|]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -3095,7 +3534,13 @@ export function parseDomProductText(rawText) {
   return { cleanedName, last4: resolvedLast4, balance, currency };
 }
 
-async function scrapeProductsDomFallback(page, accountsMap, config) {
+async function scrapeProductsDomFallback(
+  page,
+  accountsMap,
+  config,
+  domFallbackIds = null,
+  extractStats = null
+) {
   const domProducts = await page
     .evaluate(() => {
       const found = [];
@@ -3140,6 +3585,10 @@ async function scrapeProductsDomFallback(page, accountsMap, config) {
         accountRole,
         enabled: true,
       });
+      if (domFallbackIds) domFallbackIds.add(bankAccountId);
+      if (extractStats?.accountsSourceBreakdown) {
+        extractStats.accountsSourceBreakdown.domFallbackAdded += 1;
+      }
     }
   }
 }
