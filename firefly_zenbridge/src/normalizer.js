@@ -174,15 +174,24 @@ export function normalizeTransactionsLocally({
     )
   );
 
-  const sorted = [...rawTransactions].sort((a, b) =>
-    String(a.date || '').localeCompare(String(b.date || ''))
-  );
+  const sorted = [...rawTransactions].sort((a, b) => {
+    const cmp = String(a.date || '').localeCompare(String(b.date || ''));
+    if (cmp !== 0) return cmp;
+    // При совпадении времени списание должно идти раньше зачисления
+    const aAmt = Number(a.amount || 0);
+    const bAmt = Number(b.amount || 0);
+    if (aAmt < 0 && bAmt >= 0) return -1;
+    if (bAmt < 0 && aAmt >= 0) return 1;
+    return 0;
+  });
 
   const used = new Set();
   const operations = [];
   let transferMatchesCount = 0;
   let singleLegTransfersCount = 0;
 
+  // Проход 1: попарная склейка 1-к-1 между любыми двумя своими счетами/картами в окне 48 ч
+  // (отдельным проходом, чтобы зачисление с более ранним временем не "съедалось" как доход до пары!)
   for (let i = 0; i < sorted.length; i += 1) {
     const tx = sorted[i];
     const txKey = tx.externalId || `idx-${i}`;
@@ -192,7 +201,6 @@ export function normalizeTransactionsLocally({
     const txAccLower = String(tx.account || '').trim().toLowerCase();
     const txTime = new Date(tx.date).getTime();
 
-    // 1. Попарная склейка 1-к-1 между любыми двумя своими счетами/картами в окне 48 ч
     if (amount < 0 && ownedSet.has(txAccLower)) {
       let bestPairIndex = -1;
       let bestScore = Number.POSITIVE_INFINITY;
@@ -246,9 +254,18 @@ export function normalizeTransactionsLocally({
           tags: ['local-transfer', 'paired', tx.source || 'gazprombank'],
           rationale: 'Попарное совпадение списания и зачисления между своими счетами (окно 48 ч)',
         });
-        continue;
       }
     }
+  }
+
+  // Проход 2: односторонние переводы и обычные доходы/расходы
+  for (let i = 0; i < sorted.length; i += 1) {
+    const tx = sorted[i];
+    const txKey = tx.externalId || `idx-${i}`;
+    if (used.has(txKey)) continue;
+
+    const amount = Number(tx.amount || 0);
+    const txAccLower = String(tx.account || '').trim().toLowerCase();
 
     // 2. Односторонний перевод (в выписке пришла только одна нога, но указан свой счёт/карта получателя или отправителя)
     if (ownedSet.has(txAccLower)) {

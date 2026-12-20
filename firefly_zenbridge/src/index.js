@@ -58,6 +58,7 @@ async function main() {
     firefly,
     zenRuntime,
     otpQueue,
+    vault,
   });
 
   const refreshRuntimeConfig = () => {
@@ -134,7 +135,7 @@ async function main() {
 
   const keepAliveTimer = setInterval(() => {
     void syncEngine.keepAlive().catch(() => {});
-  }, 20 * 60_000);
+  }, 10 * 60_000);
 
   const shutdown = async (signal) => {
     logger.info('boot', `Получен ${signal}, сохранение сессии и корректная остановка...`);

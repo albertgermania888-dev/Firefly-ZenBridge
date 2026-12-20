@@ -268,6 +268,14 @@ export function renderAddonWebUi() {
             </select>
           </label>
           <label>
+            Код доступа ГПБ (4 цифры, опционально — для автовхода при истечении короткой сессии)
+            <input id="cfg-gpb-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="new-password" placeholder="Сохраняется в зашифрованном vault.enc" />
+          </label>
+          <div class="check" id="cfg-gpb-pin-clear-wrap" style="display:none;margin-top:-6px;">
+            <input id="cfg-gpb-pin-clear" type="checkbox" />
+            <span>Очистить сохранённый код доступа</span>
+          </div>
+          <label>
             Прокси для ГПБ (опционально, если сервер вне РФ: http:// или socks5://)
             <input id="cfg-proxy" type="password" autocomplete="new-password" placeholder="Сохраняется в зашифрованном vault.enc" />
           </label>
@@ -386,6 +394,7 @@ export function renderAddonWebUi() {
         <p class="hint" id="ops-preview-hint" style="margin-bottom:8px;">
           Показаны последние операции из оперативной памяти (на диск не сохраняются). В Firefly III они записываются после нажатия «Сохранить счета» и «Синхронизировать ГПБ» (при включённой опции автосоздания счетов, если их ещё нет в Firefly III).
         </p>
+        <div id="ops-preview-warn" class="session-bar warn" style="display:none;margin-top:0;margin-bottom:8px;"></div>
         <div id="ops-preview-empty" class="empty-acc">
           Операции ещё не загружены в этом запуске аддона. Нажмите «Подключить / Проверить вход» или «Синхронизировать ГПБ».
         </div>
@@ -581,7 +590,7 @@ export function renderAddonWebUi() {
       metaDiv.className = 'mono';
       metaDiv.style.color = '#64748b';
       const parts = [getProductKindLabel(acc)];
-      if (acc.last4) parts.push('•• ' + acc.last4);
+      if (isCard && acc.last4) parts.push('•• ' + acc.last4);
       parts.push(acc.currency || 'RUB');
       metaDiv.textContent = parts.join(' · ');
       tdBank.appendChild(nameDiv);
@@ -728,7 +737,7 @@ export function renderAddonWebUi() {
           parts.push('Сессия сохранена в gpb-session.enc (' + formatShortTime(info.savedAt) + ')');
           parts.push('cookies: ' + (info.cookiesCount || 0) + ', local: ' + (info.localStorageKeys || 0) + ', session: ' + (info.sessionStorageKeys || 0));
         }
-        parts.push('браузер в памяти: ' + (info.warmBrowserAlive ? 'активен (keep-alive раз в 20 мин)' : 'выгружен'));
+        parts.push('браузер в памяти: ' + (info.warmBrowserAlive ? 'активен (keep-alive раз в 10 мин)' : 'выгружен'));
         if (info.lastKeepAliveAt) {
           parts.push('продление: ' + formatShortTime(info.lastKeepAliveAt));
         }
@@ -736,7 +745,7 @@ export function renderAddonWebUi() {
         return;
       }
       bar.className = 'session-bar';
-      bar.textContent = 'Сохранённой сессии пока нет. После первого входа cookies, localStorage и sessionStorage сохраняются в зашифрованный gpb-session.enc и переживают обновление аддона. Пока браузер активен, выполняется мягкое продление раз в 20 мин.';
+      bar.textContent = 'Сохранённой сессии пока нет. После первого входа cookies, localStorage и sessionStorage сохраняются в зашифрованный gpb-session.enc и переживают обновление аддона. Пока браузер активен, выполняется мягкое продление раз в 10 мин.';
     };
 
     const OP_TYPE_LABEL = {
@@ -763,6 +772,20 @@ export function renderAddonWebUi() {
           hintEl.textContent =
             'Окно выборки: ' + data.dateWindow.from + ' — ' + data.dateWindow.to +
             ' (показано до 50 операций, хранятся только в оперативной памяти). В Firefly III записываются после «Сохранить счета» и «Синхронизировать ГПБ».';
+        }
+
+        const warnEl = document.getElementById('ops-preview-warn');
+        const meta = data.meta || null;
+        if (warnEl) {
+          if (meta && meta.catalogCount > 1 && meta.unattributed > 0) {
+            warnEl.style.display = 'block';
+            warnEl.textContent =
+              'Внимание: ' + meta.unattributed + ' из ' + meta.total +
+              ' операций пришли из общей ленты ГПБ без ID карты/счёта (фильтр «Карты и счета» не сопоставил все продукты). Из-за этого переводы между счетами могут отображаться как отдельные доход и расход — скачайте свежий отчёт отладки.';
+          } else {
+            warnEl.style.display = 'none';
+            warnEl.textContent = '';
+          }
         }
 
         if (!ops.length) {
@@ -904,6 +927,12 @@ export function renderAddonWebUi() {
         ? 'Токен сохранён в vault.enc (оставьте пустым)'
         : 'Вставьте Personal Access Token Firefly III';
       document.getElementById('cfg-gpb-url').value = c.gpb_entry_url || 'https://online.gpb.ru/';
+      document.getElementById('cfg-gpb-pin').value = '';
+      document.getElementById('cfg-gpb-pin').placeholder = c.gpb_access_code_saved
+        ? 'Код доступа сохранён в vault.enc (оставьте пустым)'
+        : '4 цифры (опционально, для автовхода)';
+      document.getElementById('cfg-gpb-pin-clear').checked = false;
+      document.getElementById('cfg-gpb-pin-clear-wrap').style.display = c.gpb_access_code_saved ? 'flex' : 'none';
       document.getElementById('cfg-proxy').value = '';
       document.getElementById('cfg-proxy').placeholder = c.proxy_url_saved
         ? 'Прокси сохранён в vault.enc (оставьте пустым)'
@@ -1144,6 +1173,8 @@ export function renderAddonWebUi() {
           firefly_url: document.getElementById('cfg-ff-url').value.trim(),
           firefly_token: document.getElementById('cfg-ff-token').value.trim(),
           gpb_entry_url: document.getElementById('cfg-gpb-url').value,
+          gpb_access_code: document.getElementById('cfg-gpb-pin').value.trim(),
+          clear_gpb_access_code: document.getElementById('cfg-gpb-pin-clear').checked,
           proxy_url: document.getElementById('cfg-proxy').value.trim(),
           clear_proxy: document.getElementById('cfg-proxy-clear').checked,
           cron_schedule: document.getElementById('cfg-cron').value.trim(),

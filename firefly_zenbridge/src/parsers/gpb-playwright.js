@@ -321,10 +321,13 @@ export async function closeWarmGpbSession(config, logger, saveBeforeClose = true
   }
 }
 
-export async function keepWarmGpbSessionAlive(config, logger) {
+export async function keepWarmGpbSessionAlive(config, logger, gpbAccessCode = '') {
   if (!warmGpb.context || !warmGpb.page || warmGpb.page.isClosed()) {
     return { ok: false, reason: 'no_warm_browser' };
   }
+  const validPin = /^\d{4}$/.test(String(gpbAccessCode || '').trim())
+    ? String(gpbAccessCode).trim()
+    : '';
   const page = warmGpb.page;
   let sawAuthError = false;
   let onRes = null;
@@ -352,7 +355,33 @@ export async function keepWarmGpbSessionAlive(config, logger) {
       timeout: 30000,
     });
     await page.waitForTimeout(3000);
-    const screen = await detectAuthScreen(page);
+    let screen = await detectAuthScreen(page);
+    let unlockedWithPin = false;
+
+    // Если банк запросил только 4-значный код доступа и он сохранён в vault.enc —
+    // делаем строго 1 тихую попытку разблокировки (антиблокировка).
+    if (screen.kind === 'access_code' && validPin && !sawAuthError) {
+      logger?.info('gpb', 'Продление сессии: однократная автоввод-проверка сохранённого кода доступа');
+      await fillGpbOtp(page, validPin, screen.singleCharOtpCount);
+      const deadline = Date.now() + 9000;
+      await page.waitForTimeout(1800);
+      while (Date.now() < deadline) {
+        screen = await detectAuthScreen(page);
+        if (screen.kind !== 'access_code' && !screen.isLoginUrl) {
+          unlockedWithPin = true;
+          break;
+        }
+        await page.waitForTimeout(900);
+      }
+      if (!unlockedWithPin) {
+        logger?.warn(
+          'gpb',
+          'Продление сессии: сохранённый код доступа не принят — автозапуск приостановлен'
+        );
+        return { ok: false, expired: true, reason: 'access_code_rejected' };
+      }
+    }
+
     if (
       sawAuthError ||
       screen.isLoginUrl ||
@@ -374,8 +403,13 @@ export async function keepWarmGpbSessionAlive(config, logger) {
     }
     await captureAndPersistSession(warmGpb.context, page, config, logger);
     warmGpb.lastKeepAliveAt = new Date().toISOString();
-    logger?.debug('gpb', 'Тёплая сессия ГПБ успешно поддержана и обновлена');
-    return { ok: true, savedAt: warmGpb.lastKeepAliveAt };
+    logger?.debug(
+      'gpb',
+      unlockedWithPin
+        ? 'Тёплая сессия ГПБ разблокирована по коду доступа и сохранена'
+        : 'Тёплая сессия ГПБ успешно поддержана и обновлена'
+    );
+    return { ok: true, unlockedWithPin, savedAt: warmGpb.lastKeepAliveAt };
   } catch (err) {
     logger?.warn('gpb', `Не удалось выполнить мягкий keep-alive ГПБ: ${err.message}`);
     return { ok: false, reason: 'error', error: err.message };
@@ -608,7 +642,11 @@ export async function runGpbPlaywright({
   dumpOnly = false,
   interactive = false,
   zenStatus = null,
+  gpbAccessCode = '',
 }) {
+  const validPin = /^\d{4}$/.test(String(gpbAccessCode || '').trim())
+    ? String(gpbAccessCode).trim()
+    : '';
   const profileDir = path.join(config.profilesDir, 'gazprombank');
   fs.mkdirSync(profileDir, { recursive: true });
   try {
@@ -644,6 +682,14 @@ export async function runGpbPlaywright({
     depositsKeptStates: [],
     depositsSkippedStates: [],
     skippedInactiveOther: 0,
+    perProductHistory: {
+      dropdownFound: false,
+      attempted: 0,
+      matched: 0,
+      opsAttributed: 0,
+      opsUnattributed: 0,
+      dropdownOptionsCount: 0,
+    },
   };
   const rawOperations = [];
   const networkTrace = [];
@@ -651,6 +697,8 @@ export async function runGpbPlaywright({
   const consoleMessages = [];
   const pageErrors = [];
   const redirectChain = [];
+  let activeFilterAccount = null;
+  let lastOpsResponseAt = 0;
   let blockedThirdParty = 0;
   let mainNavStatus = null;
   let mainNavHeaders = {};
@@ -1053,15 +1101,38 @@ export async function runGpbPlaywright({
           if (
             ['cards', 'accounts', 'deposits', 'operations'].includes(endpointKind) &&
             !schemaSamples[pathHint] &&
-            Object.keys(schemaSamples).length < 10
+            Object.keys(schemaSamples).length < 14
           ) {
             schemaSamples[pathHint] = extractSchemaSample(json, 5);
+          }
+          if (endpointKind === 'operations') {
+            lastOpsResponseAt = Date.now();
+            const reqKey = `REQ:${pathHint}`;
+            if (!schemaSamples[reqKey] && Object.keys(schemaSamples).length < 14) {
+              try {
+                const postRaw = response.request().postData();
+                if (postRaw) {
+                  const postJson = JSON.parse(postRaw);
+                  if (postJson && typeof postJson === 'object') {
+                    schemaSamples[reqKey] = extractSchemaSample(postJson, 4);
+                  }
+                }
+              } catch {
+                // Игнорируем не-JSON тело запроса
+              }
+            }
           }
           if (['cards', 'accounts', 'deposits'].includes(endpointKind)) {
             extractAccountsFromPayload(json, accountsMap, config, endpointKind, extractStats);
           }
           if (endpointKind === 'operations' || endpointKind === 'generic') {
-            extractOperationsFromPayload(json, rawOperations, accountsMap, config);
+            extractOperationsFromPayload(
+              json,
+              rawOperations,
+              accountsMap,
+              config,
+              activeFilterAccount
+            );
           }
         }
       } catch {
@@ -1196,8 +1267,67 @@ export async function runGpbPlaywright({
 
       const kind = authState.kind;
 
-      // На экране «Создайте код доступа» сначала пытаемся пропустить шаг через «Создать позже»
-      if (kind === 'access_code_create' && authState.hasSkipAccessCode) {
+      // Если пользователь задал 4-значный код доступа в настройках (vault.enc) —
+      // используем его автоматически (1 попытка на шаг, без логирования значения).
+      if (kind === 'access_code_create' && validPin && attempts.access_code_create === 0) {
+        attempts.access_code_create += 1;
+        await saveScreenshot('auto_access_code_create');
+        logger.info('gpb', 'Автоматическая установка сохранённого кода доступа на экране создания');
+        await fillGpbOtp(page, validPin, authState.singleCharOtpCount);
+        authStepsDone.push('access_code_create_auto');
+        const nextDeadline = Date.now() + 10000;
+        await page.waitForTimeout(1800);
+        while (Date.now() < nextDeadline) {
+          const probe = await detectAuthScreen(page);
+          if (probe.kind !== 'access_code_create' || accountsMap.size > 0 || !probe.isLoginUrl) {
+            break;
+          }
+          await page.waitForTimeout(800);
+        }
+        await saveScreenshot('after_auto_access_code_create');
+        continue;
+      }
+
+      if (kind === 'access_code_repeat' && validPin && attempts.access_code_repeat === 0) {
+        attempts.access_code_repeat += 1;
+        await saveScreenshot('auto_access_code_repeat');
+        logger.info('gpb', 'Автоматическое подтверждение сохранённого кода доступа');
+        await fillGpbOtp(page, validPin, authState.singleCharOtpCount);
+        authStepsDone.push('access_code_repeat_auto');
+        const nextDeadline = Date.now() + 10000;
+        await page.waitForTimeout(1800);
+        while (Date.now() < nextDeadline) {
+          const probe = await detectAuthScreen(page);
+          if (probe.kind !== 'access_code_repeat' || accountsMap.size > 0 || !probe.isLoginUrl) {
+            break;
+          }
+          await page.waitForTimeout(800);
+        }
+        await saveScreenshot('after_auto_access_code_repeat');
+        continue;
+      }
+
+      if (kind === 'access_code' && validPin && attempts.access_code === 0) {
+        attempts.access_code += 1;
+        await saveScreenshot('auto_access_code');
+        logger.info('gpb', 'Автоматический ввод сохранённого кода доступа (1 попытка)');
+        await fillGpbOtp(page, validPin, authState.singleCharOtpCount);
+        authStepsDone.push('access_code_auto');
+        const nextDeadline = Date.now() + 10000;
+        await page.waitForTimeout(1800);
+        while (Date.now() < nextDeadline) {
+          const probe = await detectAuthScreen(page);
+          if (probe.kind !== 'access_code' || accountsMap.size > 0 || !probe.isLoginUrl) {
+            break;
+          }
+          await page.waitForTimeout(800);
+        }
+        await saveScreenshot('after_auto_access_code');
+        continue;
+      }
+
+      // Если сохранённого кода доступа нет — на экране «Создайте код доступа» жмём «Создать позже»
+      if (kind === 'access_code_create' && !validPin && authState.hasSkipAccessCode) {
         await saveScreenshot('skip_access_code_prompt');
         const skipped = await clickSkipAccessCodeButton(page);
         if (skipped) {
@@ -1221,7 +1351,10 @@ export async function runGpbPlaywright({
 
       if (!interactive) {
         diagnosis = 'LOGIN_REQUIRED';
-        fatalError = 'Сессия не авторизована — нажмите «Подключить / Проверить вход» для ввода телефона и кода подтверждения.';
+        fatalError =
+          kind === 'access_code' && validPin
+            ? 'Сохранённый код доступа не принят банком — автозапуск приостановлен, выполните вход вручную.'
+            : 'Сессия не авторизована — нажмите «Подключить / Проверить вход» для ввода телефона и кода подтверждения.';
         throw new Error('GPB_SESSION_EXPIRED_USE_WEB_UI');
       }
 
@@ -1393,6 +1526,30 @@ export async function runGpbPlaywright({
         const domOps = await scrapeDomFallback(page, accountsMap, config);
         rawOperations.push(...domOps);
       }
+
+      // Если единый список операций ГПБ не содержит ID счёта/карты —
+      // аккуратно проходимся по фильтру «Карты и счета», чтобы разнести операции и переводы по реальным продуктам.
+      const unattributedBefore = rawOperations.filter((o) => !o.accountAttributed).length;
+      if (!usedDomFallback && accountsMap.size > 1 && unattributedBefore > 0) {
+        await collectPerProductHistoryViaFilter({
+          page,
+          accounts: [...accountsMap.values()].filter((a) => isReadableName(a.bankName)).slice(0, 12),
+          setActiveAccount: (acc) => {
+            activeFilterAccount = acc;
+          },
+          getLastOpsResponseAt: () => lastOpsResponseAt,
+          stats: extractStats.perProductHistory,
+          logger,
+        });
+        activeFilterAccount = null;
+      }
+
+      extractStats.perProductHistory.opsAttributed = rawOperations.filter(
+        (o) => o.accountAttributed
+      ).length;
+      extractStats.perProductHistory.opsUnattributed = rawOperations.filter(
+        (o) => !o.accountAttributed
+      ).length;
     }
 
     // Применяем фильтр периода синхронизации (lookbackDays)
@@ -1704,11 +1861,18 @@ function buildBankAccountId(rawId, kind, last4, bankName) {
   return `gpb-${kind}-${last4 || hash}`;
 }
 
-function formatUniqueDisplayName(rawName, defaultPrefix, last4, currency, defaultCurrency) {
+function formatUniqueDisplayName(
+  rawName,
+  defaultPrefix,
+  last4,
+  currency,
+  defaultCurrency,
+  includeLast4 = true
+) {
   const picked = pickText(rawName);
   const base = (picked || defaultPrefix).replace(/\s+/g, ' ').trim();
   const hasLast4 = last4 && base.includes(last4);
-  const withLast4 = last4 && !hasLast4 ? `${base} •• ${last4}` : base;
+  const withLast4 = includeLast4 && last4 && !hasLast4 ? `${base} •• ${last4}` : base;
   const withCurr =
     currency && currency !== defaultCurrency && !withLast4.toUpperCase().includes(currency)
       ? `${withLast4} (${currency})`
@@ -1747,31 +1911,81 @@ function extractCurrency(raw, fallback = 'RUB') {
   return /^[A-Z]{3}$/.test(upper) ? upper : 'RUB';
 }
 
+function getRawExpDate(node) {
+  if (!node || typeof node !== 'object') return undefined;
+  return (
+    node.private?.expDate ??
+    node.private?.expireDate ??
+    node.private?.expiryDate ??
+    node.private?.validThru ??
+    node.expDate ??
+    node.expireDate ??
+    node.expiryDate ??
+    node.expirationDate ??
+    node.validThru ??
+    node.validUntil ??
+    node.endDate ??
+    node.closeDate ??
+    node.closedAt ??
+    node.validityDate
+  );
+}
+
+export function getExpDateFormatShape(node) {
+  const raw = getRawExpDate(node);
+  if (raw === undefined || raw === null || raw === '') return 'none';
+  if (typeof raw === 'number') {
+    return raw < 1e12 ? 'unix_sec' : 'unix_ms';
+  }
+  const str = pickText(raw);
+  if (!str) return 'other';
+  if (/^\d{1,2}\/\d{2}$/.test(str)) return 'MM/YY';
+  if (/^\d{1,2}\/\d{4}$/.test(str)) return 'MM/YYYY';
+  if (/^\d{4}-\d{2}$/.test(str)) return 'YYYY-MM';
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) return 'YYYY-MM-DD';
+  if (/^\d{1,2}\.\d{1,2}\.\d{4}$/.test(str)) return 'DD.MM.YYYY';
+  if (/^\d{10}$/.test(str)) return 'unix_sec';
+  if (/^\d{13}$/.test(str)) return 'unix_ms';
+  if (/^\d+$/.test(str)) return 'digits';
+  return 'other';
+}
+
 export function isCardExpired(node, now = new Date()) {
   if (!node || typeof node !== 'object') return false;
   if (node.isExpired === true || node.expired === true) return true;
-  const raw =
-    node.private?.expDate ||
-    node.private?.expireDate ||
-    node.private?.expiryDate ||
-    node.private?.validThru ||
-    node.expDate ||
-    node.expireDate ||
-    node.expiryDate ||
-    node.expirationDate ||
-    node.validThru ||
-    node.validUntil ||
-    node.endDate ||
-    node.closeDate ||
-    node.closedAt ||
-    node.validityDate;
-  if (!raw) return false;
+  const raw = getRawExpDate(node);
+  if (raw === undefined || raw === null || raw === '') return false;
+
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    return ms < now.getTime() - 86400_000;
+  }
+
   const str = pickText(raw);
   if (!str) return false;
+
+  // Numeric timestamp passed as string
+  if (/^\d{10}$/.test(str)) {
+    return Number(str) * 1000 < now.getTime() - 86400_000;
+  }
+  if (/^\d{13}$/.test(str)) {
+    return Number(str) < now.getTime() - 86400_000;
+  }
 
   const nowYear = now.getUTCFullYear();
   const nowMonth = now.getUTCMonth() + 1;
 
+  // Format DD.MM.YYYY
+  const ddmmyyyy = str.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
+  if (ddmmyyyy) {
+    const dd = Number(ddmmyyyy[1]);
+    const mm = Number(ddmmyyyy[2]);
+    const yy = Number(ddmmyyyy[3]);
+    if (mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31) {
+      const endMs = Date.UTC(yy, mm - 1, dd, 23, 59, 59);
+      return endMs < now.getTime() - 86400_000;
+    }
+  }
   // Format MM/YY or MM/YYYY
   const mmyy = str.match(/^(\d{1,2})\s*[\/.\-]\s*(\d{2}|\d{4})$/);
   if (mmyy) {
@@ -1793,7 +2007,6 @@ export function isCardExpired(node, now = new Date()) {
   // Full ISO/date string
   const parsed = new Date(str);
   if (!Number.isNaN(parsed.getTime())) {
-    // Compare end-of-day UTC
     return parsed.getTime() < now.getTime() - 86400_000;
   }
   return false;
@@ -1886,6 +2099,7 @@ export function extractAccountsFromPayload(
       issueCode,
       isWorking: typeof node?.isWorking === 'boolean' ? node.isWorking : null,
       isHidden: typeof node?.isHidden === 'boolean' ? node.isHidden : null,
+      expDateFormat: getExpDateFormatShape(node),
       reason: reason || null,
     });
   };
@@ -1980,8 +2194,14 @@ export function extractAccountsFromPayload(
       else if (endpointKind === 'accounts') bump('accountsSeen');
       else if (endpointKind === 'deposits') bump('depositsSeen');
 
-      const expired = endpointKind === 'deposits' ? false : isCardExpired(node);
+      const stateCodeUpper = String(node?.state?.code || '').toUpperCase();
+      const isActiveVisibleCard =
+        endpointKind === 'cards' && stateCodeUpper === 'ACTIVE' && node.isHidden !== true;
       const inactive = isProductInactive(node);
+      // Банк может продлевать действующие карты (МИР/зарплатные) без обновления expDate —
+      // не отбрасываем карту со статусом ACTIVE и isHidden !== true по полю срока действия.
+      const expired =
+        endpointKind === 'deposits' || isActiveVisibleCard ? false : isCardExpired(node);
 
       if (expired) {
         if (endpointKind === 'cards') {
@@ -2032,12 +2252,14 @@ export function extractAccountsFromPayload(
       node.currency || config.accountCurrency || 'RUB'
     );
 
+    const includeLast4 = kind === 'card' || kind === 'credit';
     const bankName = formatUniqueDisplayName(
       rawName,
       defaultPrefix,
       last4,
       currency,
-      config.accountCurrency || 'RUB'
+      config.accountCurrency || 'RUB',
+      includeLast4
     );
     if (!isReadableName(bankName)) continue;
 
@@ -2058,14 +2280,36 @@ export function extractAccountsFromPayload(
       enabled: true,
     });
   }
+
+  // Если два счёта/вклада без последних 4 цифр получили одинаковое имя — аккуратно различаем их
+  const seenNames = new Map();
+  for (const acc of accountsMap.values()) {
+    const key = acc.bankName.toLowerCase();
+    if (!seenNames.has(key)) {
+      seenNames.set(key, [acc]);
+    } else {
+      seenNames.get(key).push(acc);
+    }
+  }
+  for (const group of seenNames.values()) {
+    if (group.length < 2) continue;
+    group.forEach((acc, idx) => {
+      const suffix = acc.last4 ? `•• ${acc.last4}` : `(${idx + 1})`;
+      if (!acc.bankName.includes(suffix)) {
+        const nextName = `${acc.bankName} ${suffix}`.slice(0, 110);
+        acc.bankName = nextName;
+        acc.fireflyName = nextName;
+      }
+    });
+  }
 }
 
-function matchAccountForOperation(node, accountsMap, config) {
+function matchAccountForOperation(node, accountsMap, config, forcedAccount = null) {
   const opAccId = node.accountId || node.productId || node.account?.id || node.cardId || node.extProductId || '';
   if (opAccId) {
     const exactId = buildBankAccountId(opAccId, 'card', '', '');
     if (accountsMap.has(exactId)) {
-      return accountsMap.get(exactId);
+      return { acc: accountsMap.get(exactId), attributed: true };
     }
   }
 
@@ -2077,7 +2321,7 @@ function matchAccountForOperation(node, accountsMap, config) {
   if (last4) {
     for (const acc of accountsMap.values()) {
       if (acc.last4 && acc.last4 === last4) {
-        return acc;
+        return { acc, attributed: true };
       }
     }
   }
@@ -2094,17 +2338,19 @@ function matchAccountForOperation(node, accountsMap, config) {
     const lowerHint = hintName.toLowerCase();
     for (const acc of accountsMap.values()) {
       if (acc.bankName.toLowerCase().includes(lowerHint) || lowerHint.includes(acc.bankName.toLowerCase())) {
-        return acc;
+        return { acc, attributed: true };
       }
     }
     const { kind, accountRole, defaultPrefix } = detectProductKind(hintName, pickText(node.accountType));
     const currency = extractCurrency(node, config.accountCurrency || 'RUB');
+    const includeLast4 = kind === 'card' || kind === 'credit';
     const bankName = formatUniqueDisplayName(
       hintName,
       defaultPrefix,
       last4,
       currency,
-      config.accountCurrency || 'RUB'
+      config.accountCurrency || 'RUB',
+      includeLast4
     );
     const bankAccountId = buildBankAccountId(opAccId, kind, last4, bankName);
     const created = {
@@ -2119,13 +2365,17 @@ function matchAccountForOperation(node, accountsMap, config) {
       enabled: true,
     };
     accountsMap.set(bankAccountId, created);
-    return created;
+    return { acc: created, attributed: true };
+  }
+
+  if (forcedAccount && forcedAccount.bankAccountId) {
+    return { acc: forcedAccount, attributed: true };
   }
 
   const fallbackList = [...accountsMap.values()];
   const preferredCard = fallbackList.find((a) => a.kind === 'card' && a.accountRole === 'defaultAsset');
-  if (preferredCard) return preferredCard;
-  if (fallbackList.length > 0) return fallbackList[0];
+  if (preferredCard) return { acc: preferredCard, attributed: false };
+  if (fallbackList.length > 0) return { acc: fallbackList[0], attributed: false };
 
   const fallbackAcc = {
     bankAccountId: 'gpb-primary',
@@ -2139,11 +2389,22 @@ function matchAccountForOperation(node, accountsMap, config) {
     enabled: true,
   };
   accountsMap.set(fallbackAcc.bankAccountId, fallbackAcc);
-  return fallbackAcc;
+  return { acc: fallbackAcc, attributed: false };
 }
 
-export function extractOperationsFromPayload(payload, outList, accountsMap, config) {
-  const seenLocal = new Set(outList.map((o) => o.rawKey).filter(Boolean));
+export function extractOperationsFromPayload(
+  payload,
+  outList,
+  accountsMap,
+  config,
+  forcedAccount = null
+) {
+  const existingByKey = new Map();
+  for (const existing of outList) {
+    if (existing.rawKey) {
+      existingByKey.set(existing.rawKey, existing);
+    }
+  }
 
   const walk = (node, depth = 0) => {
     if (!node || depth > 7) return;
@@ -2211,7 +2472,12 @@ export function extractOperationsFromPayload(payload, outList, accountsMap, conf
       }
 
       const dateStr = normalizeIsoDate(rawDate);
-      const matchedAcc = matchAccountForOperation(node, accountsMap, config);
+      const { acc: matchedAcc, attributed } = matchAccountForOperation(
+        node,
+        accountsMap,
+        config,
+        forcedAccount
+      );
       const currency = extractCurrency(
         typeof amountCandidate === 'object' && amountCandidate ? amountCandidate : node,
         node.currency || matchedAcc.currency || config.accountCurrency || 'RUB'
@@ -2237,39 +2503,52 @@ export function extractOperationsFromPayload(payload, outList, accountsMap, conf
         '';
       const rawKey = opId || `${dateStr}|${amount}|${description}|${matchedAcc.bankAccountId}`;
 
-      if (!seenLocal.has(rawKey)) {
-        seenLocal.add(rawKey);
-        const payee = (
-          pickText(node.merchant?.name) ||
-          pickText(node.merchantName) ||
-          pickText(node.partnerName) ||
-          pickText(node.counterpartyName) ||
-          pickText(node.counterparty) ||
-          description
-        ).slice(0, 140);
-
-        outList.push({
-          rawKey,
-          source: 'gazprombank',
-          bankAccountId: matchedAcc.bankAccountId,
-          account: matchedAcc.bankName,
-          accountLast4: matchedAcc.last4,
-          counterpartyAccountId: cpAccRaw ? buildBankAccountId(cpAccRaw, 'card', '', '') : '',
-          counterpartyLast4: cpLast4,
-          date: dateStr,
-          amount,
-          currency,
-          description: description.slice(0, 220),
-          payee,
-          category:
-            pickText(node.category?.categoryName) ||
-            pickText(node.category?.name) ||
-            pickText(node.defaultCategoryName) ||
-            pickText(node.category) ||
-            '',
-          bankOperationId: opId,
-        });
+      const prev = existingByKey.get(rawKey);
+      if (prev) {
+        // Если первая копия пришла из общего списка без счёта, а вторая — из фильтра конкретного продукта,
+        // обновляем привязку счёта на точную!
+        if (!prev.accountAttributed && attributed) {
+          prev.bankAccountId = matchedAcc.bankAccountId;
+          prev.account = matchedAcc.bankName;
+          prev.accountLast4 = matchedAcc.last4;
+          prev.accountAttributed = true;
+        }
+        return;
       }
+
+      const payee = (
+        pickText(node.merchant?.name) ||
+        pickText(node.merchantName) ||
+        pickText(node.partnerName) ||
+        pickText(node.counterpartyName) ||
+        pickText(node.counterparty) ||
+        description
+      ).slice(0, 140);
+
+      const entry = {
+        rawKey,
+        source: 'gazprombank',
+        bankAccountId: matchedAcc.bankAccountId,
+        account: matchedAcc.bankName,
+        accountLast4: matchedAcc.last4,
+        accountAttributed: Boolean(attributed),
+        counterpartyAccountId: cpAccRaw ? buildBankAccountId(cpAccRaw, 'card', '', '') : '',
+        counterpartyLast4: cpLast4,
+        date: dateStr,
+        amount,
+        currency,
+        description: description.slice(0, 220),
+        payee,
+        category:
+          pickText(node.category?.categoryName) ||
+          pickText(node.category?.name) ||
+          pickText(node.defaultCategoryName) ||
+          pickText(node.category) ||
+          '',
+        bankOperationId: opId,
+      };
+      existingByKey.set(rawKey, entry);
+      outList.push(entry);
       return;
     }
 
@@ -2278,6 +2557,183 @@ export function extractOperationsFromPayload(payload, outList, accountsMap, conf
     }
   };
   walk(payload);
+}
+
+async function collectPerProductHistoryViaFilter({
+  page,
+  accounts,
+  setActiveAccount,
+  getLastOpsResponseAt,
+  stats,
+  logger,
+}) {
+  try {
+    const filterBtn = page
+      .locator(
+        'button:has-text("Карты и счета"), [role="button"]:has-text("Карты и счета")'
+      )
+      .first();
+    if (!(await filterBtn.isVisible().catch(() => false))) {
+      return;
+    }
+    stats.dropdownFound = true;
+    await filterBtn.click({ timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(700);
+
+    const readVisibleOptions = () =>
+      page
+        .evaluate(() => {
+          const popovers = [
+            ...document.querySelectorAll(
+              '[role="dialog"], [role="listbox"], [role="menu"], [data-testid*="filter"], [data-testid*="popover"], [class*="popover"], [class*="dropdown"], [class*="modal"]'
+            ),
+          ].filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 120 && r.height > 60;
+          });
+          const root = popovers[popovers.length - 1] || document.body;
+          const items = [
+            ...root.querySelectorAll('label, [role="option"], [role="checkbox"], li, button'),
+          ];
+          const seen = new Set();
+          const out = [];
+          for (const el of items) {
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!txt || txt.length < 3 || txt.length > 140) continue;
+            if (/^(применить|показать|готово|сбросить|отмена|закрыть|карты и счета)$/i.test(txt)) {
+              continue;
+            }
+            if (seen.has(txt)) continue;
+            seen.add(txt);
+            out.push(txt);
+          }
+          return out.slice(0, 60);
+        })
+        .catch(() => []);
+
+    const options = await readVisibleOptions();
+    stats.dropdownOptionsCount = options.length;
+    if (options.length === 0) {
+      await page.keyboard.press('Escape').catch(() => {});
+      return;
+    }
+
+    const matchOptionForAccount = (acc) => {
+      const last4 = String(acc.last4 || '').trim();
+      const cleanName = String(acc.bankName || '')
+        .replace(/•+\s*\d{4}/g, '')
+        .replace(/\([A-Z]{3}\)/g, '')
+        .trim()
+        .toLowerCase();
+      if (last4 && (acc.kind === 'card' || acc.kind === 'credit')) {
+        const hit = options.find((opt) => opt.includes(last4));
+        if (hit) return hit;
+      }
+      if (cleanName.length >= 4) {
+        const hit = options.find((opt) => opt.toLowerCase().includes(cleanName));
+        if (hit) return hit;
+      }
+      return '';
+    };
+
+    const matchedPairs = [];
+    for (const acc of accounts) {
+      const optionText = matchOptionForAccount(acc);
+      if (optionText) {
+        matchedPairs.push({ acc, optionText });
+      }
+    }
+    stats.matched = matchedPairs.length;
+
+    if (matchedPairs.length === 0) {
+      await page.keyboard.press('Escape').catch(() => {});
+      return;
+    }
+
+    logger?.info(
+      'gpb',
+      `Привязка операций по продуктам: сопоставлено ${matchedPairs.length} из ${accounts.length} в фильтре «Карты и счета»`
+    );
+
+    const applyFilterIfButtonVisible = async () => {
+      const applyBtn = page
+        .locator(
+          'button:has-text("Применить"), button:has-text("Показать"), button:has-text("Готово")'
+        )
+        .first();
+      if (await applyBtn.isVisible().catch(() => false)) {
+        await applyBtn.click().catch(() => {});
+        return true;
+      }
+      return false;
+    };
+
+    const clickResetIfVisible = async () => {
+      const resetBtn = page
+        .locator('button:has-text("Сбросить"), button:has-text("Все счета"), button:has-text("Выбрать все")')
+        .first();
+      if (await resetBtn.isVisible().catch(() => false)) {
+        await resetBtn.click().catch(() => {});
+        await page.waitForTimeout(300);
+        return true;
+      }
+      return false;
+    };
+
+    const ensureDropdownOpen = async () => {
+      const isOpen = (await readVisibleOptions()).length > 0;
+      if (!isOpen) {
+        await filterBtn.click({ timeout: 4000 }).catch(() => {});
+        await page.waitForTimeout(500);
+      }
+    };
+
+    const findOptionLocator = (text) =>
+      page
+        .locator(
+          `[role="dialog"] label:has-text(${JSON.stringify(text.slice(0, 32))}), [role="listbox"] [role="option"]:has-text(${JSON.stringify(text.slice(0, 32))}), [class*="popover"] label:has-text(${JSON.stringify(text.slice(0, 32))}), [class*="dropdown"] label:has-text(${JSON.stringify(text.slice(0, 32))}), [role="dialog"] button:has-text(${JSON.stringify(text.slice(0, 32))})`
+        )
+        .first();
+
+    for (const { acc, optionText } of matchedPairs) {
+      stats.attempted += 1;
+      await ensureDropdownOpen();
+      await clickResetIfVisible();
+      const optLoc = findOptionLocator(optionText);
+      if (!(await optLoc.isVisible().catch(() => false))) {
+        continue;
+      }
+      const beforeTs = getLastOpsResponseAt();
+      setActiveAccount(acc);
+      await optLoc.click({ timeout: 4000 }).catch(() => {});
+      await page.waitForTimeout(350);
+      await applyFilterIfButtonVisible();
+
+      const waitEnd = Date.now() + 3800;
+      while (Date.now() < waitEnd) {
+        if (getLastOpsResponseAt() > beforeTs) {
+          await page.waitForTimeout(450);
+          break;
+        }
+        await page.waitForTimeout(250);
+      }
+      setActiveAccount(null);
+
+      // Снимаем выбор, если кнопка фильтра осталась открытой
+      const stillVisible = await optLoc.isVisible().catch(() => false);
+      if (stillVisible) {
+        await optLoc.click({ timeout: 3000 }).catch(() => {});
+        await page.waitForTimeout(250);
+      }
+    }
+
+    await page.keyboard.press('Escape').catch(() => {});
+  } catch (err) {
+    setActiveAccount(null);
+    logger?.debug('gpb', `Фильтр «Карты и счета» пропущен: ${err.message}`);
+  }
 }
 
 const DOM_ACTION_WORDS_RE =
@@ -2341,12 +2797,14 @@ async function scrapeProductsDomFallback(page, accountsMap, config) {
     if (!parsed) continue;
     const { cleanedName, last4, balance, currency } = parsed;
     const { kind, accountRole, defaultPrefix } = detectProductKind(cleanedName, '');
+    const includeLast4 = kind === 'card' || kind === 'credit';
     const bankName = formatUniqueDisplayName(
       cleanedName,
       defaultPrefix,
       last4,
       currency,
-      config.accountCurrency || 'RUB'
+      config.accountCurrency || 'RUB',
+      includeLast4
     );
     const bankAccountId = buildBankAccountId('', kind, last4, bankName);
 
@@ -2607,9 +3065,11 @@ async function scrapeDomFallback(page, accountsMap, config) {
     const dateIso = parseRussianDayLabel(row.dayLabel, row.timeText);
 
     let targetAcc = defaultAcc;
+    let attributed = false;
     for (const acc of accountsList) {
       if (acc.last4 && combinedText.includes(acc.last4)) {
         targetAcc = acc;
+        attributed = true;
         break;
       }
     }
@@ -2624,6 +3084,7 @@ async function scrapeDomFallback(page, accountsMap, config) {
       bankAccountId: targetAcc.bankAccountId,
       account: targetAcc.bankName,
       accountLast4: targetAcc.last4 || '',
+      accountAttributed: attributed,
       date: dateIso,
       amount,
       currency: currency || config.accountCurrency || 'RUB',

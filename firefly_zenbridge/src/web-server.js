@@ -305,6 +305,7 @@ export function startAddonWebServer({
         firefly_url: config.fireflyUrl,
         firefly_token_saved: Boolean(config.fireflyToken || vault.has('firefly_token')),
         gpb_entry_url: config.gpbEntryUrl || 'https://online.gpb.ru/',
+        gpb_access_code_saved: Boolean(vault.has('gpb_access_code')),
         proxy_url_saved: Boolean(config.proxyUrl || vault.has('proxy_url')),
         cron_schedule: config.cronSchedule,
         lookback_days: config.lookbackDays,
@@ -334,6 +335,16 @@ export function startAddonWebServer({
             error: 'Некорректный прокси (ожидается http://, https:// или socks5://)',
           });
           return;
+        }
+        if (body.clear_gpb_access_code) {
+          vault.set('gpb_access_code', '');
+        } else if (body.gpb_access_code !== undefined && String(body.gpb_access_code).trim() !== '') {
+          const pin = String(body.gpb_access_code).trim();
+          if (!/^\d{4}$/.test(pin)) {
+            sendJson(res, 400, { error: 'Код доступа ГПБ должен состоять ровно из 4 цифр' });
+            return;
+          }
+          vault.set('gpb_access_code', pin);
         }
         if (body.firefly_token && String(body.firefly_token).trim()) {
           vault.set('firefly_token', String(body.firefly_token).trim());

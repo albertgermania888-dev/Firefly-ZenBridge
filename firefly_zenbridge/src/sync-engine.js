@@ -34,17 +34,28 @@ export function buildExternalId({
  * Автономный оркестратор синхронизации (все выбранные карты и счета Газпромбанка → Firefly III).
  */
 export class SyncEngine {
-  constructor({ config, logger, firefly, zenRuntime, otpQueue }) {
+  constructor({ config, logger, firefly, zenRuntime, otpQueue, vault = null }) {
     this.config = config;
     this.logger = logger;
     this.firefly = firefly;
     this.zenRuntime = zenRuntime;
     this.otpQueue = otpQueue;
+    this.vault = vault;
     this.running = false;
     this.lastRunMode = null;
     this.lastOperationsPreview = [];
     this.lastOperationsDateWindow = null;
     this.lastOperationsUpdatedAt = null;
+    this.lastOperationsMeta = null;
+  }
+
+  getGpbAccessCode() {
+    try {
+      const val = this.vault?.get('gpb_access_code') || '';
+      return /^\d{4}$/.test(String(val).trim()) ? String(val).trim() : '';
+    } catch {
+      return '';
+    }
   }
 
   loadState() {
@@ -91,6 +102,7 @@ export class SyncEngine {
       count: this.lastOperationsPreview.length,
       updatedAt: this.lastOperationsUpdatedAt,
       dateWindow: this.lastOperationsDateWindow,
+      meta: this.lastOperationsMeta,
       operations: this.lastOperationsPreview,
     };
   }
@@ -99,7 +111,11 @@ export class SyncEngine {
     if (this.running) return { ok: false, reason: 'busy' };
     const state = this.loadState();
     if (state.gpbSessionExpired) return { ok: false, reason: 'already_expired' };
-    const res = await keepWarmGpbSessionAlive(this.config, this.logger);
+    const res = await keepWarmGpbSessionAlive(
+      this.config,
+      this.logger,
+      this.getGpbAccessCode()
+    );
     if (res?.expired) {
       state.gpbSessionExpired = true;
       state.sources.gazprombank = {
@@ -121,6 +137,7 @@ export class SyncEngine {
     this.lastOperationsPreview = [];
     this.lastOperationsDateWindow = null;
     this.lastOperationsUpdatedAt = null;
+    this.lastOperationsMeta = null;
     const state = this.loadState();
     state.gpbConnected = false;
     state.gpbSessionExpired = false;
@@ -213,8 +230,15 @@ export class SyncEngine {
         accountAliases,
       });
 
+      const unattributedRawCount = mappedRawTx.filter((t) => t.accountAttributed === false).length;
+      const attributedRawCount = mappedRawTx.length - unattributedRawCount;
+      const distinctMappedAccounts = new Set(mappedRawTx.map((t) => t.account)).size;
+
       // Держим компактный предпросмотр операций строго в оперативной памяти (не на диске!)
       if (normalized.operations.length > 0 || fetchedAccounts.length > 0) {
+        const attributedByExtId = new Map(
+          mappedRawTx.map((t) => [t.externalId, Boolean(t.accountAttributed)])
+        );
         this.lastOperationsPreview = [...normalized.operations]
           .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
           .slice(0, 50)
@@ -231,9 +255,27 @@ export class SyncEngine {
                 : op.sourceAccount,
             type: op.type,
             category: String(op.category || '').slice(0, 60),
+            accountAttributed:
+              op.type === 'transfer'
+                ? true
+                : attributedByExtId.get(op.externalId) !== false,
           }));
         this.lastOperationsDateWindow = result.dateWindow || null;
         this.lastOperationsUpdatedAt = new Date().toISOString();
+        this.lastOperationsMeta = {
+          total: mappedRawTx.length,
+          attributed: attributedRawCount,
+          unattributed: unattributedRawCount,
+          distinctAccounts: distinctMappedAccounts,
+          catalogCount: activeAccounts.length,
+        };
+      }
+
+      if (activeAccounts.length > 1 && unattributedRawCount > 0) {
+        this.logger.warn(
+          'sync',
+          `Привязка счетов: ${unattributedRawCount} из ${mappedRawTx.length} операций пришли из общей ленты без ID карты/счёта (переводы между счетами могут не склеиться — проверьте отчёт отладки).`
+        );
       }
 
       let created = 0;
@@ -444,6 +486,7 @@ export class SyncEngine {
       dumpOnly,
       interactive,
       zenStatus,
+      gpbAccessCode: this.getGpbAccessCode(),
     });
   }
 }
