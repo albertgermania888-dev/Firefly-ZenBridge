@@ -147,12 +147,33 @@ function saveEncryptedGpbSession(config, payload, logger) {
       (acc, o) => acc + Object.keys(o?.localStorage || {}).length,
       0
     );
+    const nowSec = Date.now() / 1000;
+    const cookiesArr = Array.isArray(payload.cookies) ? payload.cookies : [];
+    let longLivedCookiesCount = 0;
+    let maxCookieExpiryDays = 0;
+    let authDomainCookiesCount = 0;
+    let omniDomainCookiesCount = 0;
+    for (const c of cookiesArr) {
+      const dom = String(c?.domain || '').toLowerCase();
+      if (dom.includes('auth.online.gpb.ru')) authDomainCookiesCount += 1;
+      if (dom.includes('omni.online.gpb.ru')) omniDomainCookiesCount += 1;
+      const exp = Number(c?.expires);
+      if (Number.isFinite(exp) && exp > nowSec) {
+        const days = Math.round(((exp - nowSec) / 86400) * 10) / 10;
+        if (days > maxCookieExpiryDays) maxCookieExpiryDays = days;
+        if (exp > nowSec + 86400) longLivedCookiesCount += 1;
+      }
+    }
     writePrivateFile(
       getSessionMetaPath(config),
       JSON.stringify(
         {
           savedAt: payload.savedAt,
-          cookiesCount: (payload.cookies || []).length,
+          cookiesCount: cookiesArr.length,
+          longLivedCookiesCount,
+          maxCookieExpiryDays,
+          authDomainCookiesCount,
+          omniDomainCookiesCount,
           originsCount,
           localStorageKeys: lsCount,
           sessionStorageKeys: ssCount,
@@ -164,7 +185,7 @@ function saveEncryptedGpbSession(config, payload, logger) {
     warmGpb.savedAt = payload.savedAt;
     logger?.debug(
       'gpb',
-      `Зашифрованная сессия сохранена (cookies=${(payload.cookies || []).length}, localStorage=${lsCount}, sessionStorage=${ssCount})`
+      `Зашифрованная сессия сохранена (cookies=${cookiesArr.length}, >24ч=${longLivedCookiesCount}, макс.срок=${maxCookieExpiryDays}д, localStorage=${lsCount}, sessionStorage=${ssCount})`
     );
     return true;
   } catch (err) {
@@ -216,6 +237,10 @@ export function getGpbSessionInfo(config) {
     savedAt: meta?.savedAt || warmGpb.savedAt || null,
     lastKeepAliveAt: warmGpb.lastKeepAliveAt || null,
     cookiesCount: meta?.cookiesCount || 0,
+    longLivedCookiesCount: meta?.longLivedCookiesCount || 0,
+    maxCookieExpiryDays: meta?.maxCookieExpiryDays || 0,
+    authDomainCookiesCount: meta?.authDomainCookiesCount || 0,
+    omniDomainCookiesCount: meta?.omniDomainCookiesCount || 0,
     localStorageKeys: meta?.localStorageKeys || 0,
     sessionStorageKeys: meta?.sessionStorageKeys || 0,
     warmBrowserAlive: warmAlive,
@@ -668,6 +693,9 @@ export async function runGpbPlaywright({
   const capturedEndpoints = [];
   const schemaSamples = {};
   const accountsMap = new Map();
+  // Строго в оперативной памяти: никогда не логируется и не пишется в отчёты/конфиг
+  const extIdsByBankAccountId = new Map();
+  let opsReqTemplate = null;
   const extractStats = {
     cardsSeen: 0,
     cardsActive: 0,
@@ -683,6 +711,12 @@ export async function runGpbPlaywright({
     depositsSkippedStates: [],
     skippedInactiveOther: 0,
     perProductHistory: {
+      apiTemplateCaptured: false,
+      apiAttempted: 0,
+      apiSucceeded: 0,
+      apiFailed: 0,
+      apiLastStatus: null,
+      apiReturnedOps: 0,
       dropdownFound: false,
       attempted: 0,
       matched: 0,
@@ -1107,23 +1141,67 @@ export async function runGpbPlaywright({
           }
           if (endpointKind === 'operations') {
             lastOpsResponseAt = Date.now();
+            const reqObj = response.request();
             const reqKey = `REQ:${pathHint}`;
-            if (!schemaSamples[reqKey] && Object.keys(schemaSamples).length < 14) {
-              try {
-                const postRaw = response.request().postData();
-                if (postRaw) {
-                  const postJson = JSON.parse(postRaw);
-                  if (postJson && typeof postJson === 'object') {
-                    schemaSamples[reqKey] = extractSchemaSample(postJson, 4);
-                  }
+            let postJson = null;
+            try {
+              const postRaw = reqObj.postData();
+              if (postRaw) {
+                const parsed = JSON.parse(postRaw);
+                if (parsed && typeof parsed === 'object') {
+                  postJson = parsed;
                 }
-              } catch {
-                // Игнорируем не-JSON тело запроса
               }
+            } catch {
+              // Игнорируем не-JSON тело запроса
+            }
+            if (postJson && !schemaSamples[reqKey] && Object.keys(schemaSamples).length < 14) {
+              schemaSamples[reqKey] = extractSchemaSample(postJson, 4);
+            }
+            // Сохраняем шаблон POST /operation/list/main строго в памяти для прямых запросов по каждому продукту
+            if (
+              !opsReqTemplate &&
+              postJson &&
+              pathHint.toLowerCase().includes('/operation/list/main') &&
+              reqObj.method().toUpperCase() === 'POST' &&
+              postJson?.data?.filter &&
+              typeof postJson.data.filter === 'object' &&
+              parsedUrl.protocol === 'https:' &&
+              GPB_ALLOWED_HOST.test(parsedUrl.hostname)
+            ) {
+              const safeHeaders = {};
+              const rawHeaders = reqObj.headers() || {};
+              for (const [k, v] of Object.entries(rawHeaders)) {
+                const lk = k.toLowerCase();
+                if (
+                  lk === 'content-type' ||
+                  lk === 'accept' ||
+                  lk === 'authorization' ||
+                  lk.startsWith('x-')
+                ) {
+                  safeHeaders[lk] = String(v);
+                }
+              }
+              if (!safeHeaders['content-type']) {
+                safeHeaders['content-type'] = 'application/json';
+              }
+              opsReqTemplate = {
+                url: parsedUrl.toString(),
+                headers: safeHeaders,
+                body: postJson,
+              };
+              extractStats.perProductHistory.apiTemplateCaptured = true;
             }
           }
           if (['cards', 'accounts', 'deposits'].includes(endpointKind)) {
-            extractAccountsFromPayload(json, accountsMap, config, endpointKind, extractStats);
+            extractAccountsFromPayload(
+              json,
+              accountsMap,
+              config,
+              endpointKind,
+              extractStats,
+              extIdsByBankAccountId
+            );
           }
           if (endpointKind === 'operations' || endpointKind === 'generic') {
             extractOperationsFromPayload(
@@ -1528,20 +1606,39 @@ export async function runGpbPlaywright({
       }
 
       // Если единый список операций ГПБ не содержит ID счёта/карты —
-      // аккуратно проходимся по фильтру «Карты и счета», чтобы разнести операции и переводы по реальным продуктам.
+      // сначала выполняем точные прямые POST-запросы /operation/list/main с extIds: [один продукт],
+      // и только при их отсутствии/сбое откатываемся к DOM-фильтру «Карты и счета».
       const unattributedBefore = rawOperations.filter((o) => !o.accountAttributed).length;
       if (!usedDomFallback && accountsMap.size > 1 && unattributedBefore > 0) {
-        await collectPerProductHistoryViaFilter({
-          page,
-          accounts: [...accountsMap.values()].filter((a) => isReadableName(a.bankName)).slice(0, 12),
-          setActiveAccount: (acc) => {
-            activeFilterAccount = acc;
-          },
-          getLastOpsResponseAt: () => lastOpsResponseAt,
-          stats: extractStats.perProductHistory,
-          logger,
-        });
-        activeFilterAccount = null;
+        const readableAccounts = [...accountsMap.values()]
+          .filter((a) => isReadableName(a.bankName))
+          .slice(0, 15);
+        if (opsReqTemplate && extIdsByBankAccountId.size > 0) {
+          await collectPerProductHistoryViaApi({
+            page,
+            template: opsReqTemplate,
+            accounts: readableAccounts,
+            extIdMap: extIdsByBankAccountId,
+            rawOperations,
+            accountsMap,
+            config,
+            stats: extractStats.perProductHistory,
+            logger,
+          });
+        }
+        if (extractStats.perProductHistory.apiSucceeded === 0) {
+          await collectPerProductHistoryViaFilter({
+            page,
+            accounts: readableAccounts.slice(0, 12),
+            setActiveAccount: (acc) => {
+              activeFilterAccount = acc;
+            },
+            getLastOpsResponseAt: () => lastOpsResponseAt,
+            stats: extractStats.perProductHistory,
+            logger,
+          });
+          activeFilterAccount = null;
+        }
       }
 
       extractStats.perProductHistory.opsAttributed = rawOperations.filter(
@@ -1653,6 +1750,9 @@ export async function runGpbPlaywright({
     await captureDomDiagnostics();
     throw err;
   } finally {
+    // Очищаем чувствительные шаблоны запросов и extId сразу после завершения запуска
+    opsReqTemplate = null;
+    extIdsByBankAccountId.clear();
     if (page && !page.isClosed()) {
       if (onConsole) page.off('console', onConsole);
       if (onPageError) page.off('pageerror', onPageError);
@@ -2072,7 +2172,8 @@ export function extractAccountsFromPayload(
   accountsMap,
   config,
   endpointKind = 'generic',
-  extractStats = null
+  extractStats = null,
+  extIdMap = null
 ) {
   if (endpointKind === 'ignore' || endpointKind === 'operations') return;
   const candidates = [];
@@ -2268,6 +2369,11 @@ export function extractAccountsFromPayload(
     else if (endpointKind === 'accounts' && !accountsMap.has(bankAccountId)) bump('accountsActive');
     else if (endpointKind === 'deposits' && !accountsMap.has(bankAccountId)) bump('depositsActive');
 
+    const rawExtId = pickText(node.extId);
+    if (extIdMap && rawExtId) {
+      extIdMap.set(bankAccountId, rawExtId);
+    }
+
     accountsMap.set(bankAccountId, {
       bankAccountId,
       bankName,
@@ -2305,7 +2411,18 @@ export function extractAccountsFromPayload(
 }
 
 function matchAccountForOperation(node, accountsMap, config, forcedAccount = null) {
-  const opAccId = node.accountId || node.productId || node.account?.id || node.cardId || node.extProductId || '';
+  const opAccId =
+    node.accountId ||
+    node.accountExtId ||
+    node.cardExtId ||
+    node.productExtId ||
+    node.productId ||
+    node.account?.extId ||
+    node.account?.id ||
+    node.card?.extId ||
+    node.cardId ||
+    node.extProductId ||
+    '';
   if (opAccId) {
     const exactId = buildBankAccountId(opAccId, 'card', '', '');
     if (accountsMap.has(exactId)) {
@@ -2559,6 +2676,127 @@ export function extractOperationsFromPayload(
   walk(payload);
 }
 
+export async function collectPerProductHistoryViaApi({
+  page,
+  template,
+  accounts,
+  extIdMap,
+  rawOperations,
+  accountsMap,
+  config,
+  stats,
+  logger,
+}) {
+  if (!page || !template?.url || !template?.body || !extIdMap?.size) return;
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(template.url);
+    if (parsedUrl.protocol !== 'https:' || !GPB_ALLOWED_HOST.test(parsedUrl.hostname)) {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  // Сначала опрашиваем карты (чтобы карточные покупки привязывались к карте, а не к родительскому счёту),
+  // затем накопительные/текущие счета и вклады (чтобы обе стороны перевода получили разные bankAccountId).
+  const ordered = [...(accounts || [])]
+    .filter((a) => extIdMap.has(a.bankAccountId))
+    .sort((a, b) => {
+      const rank = (x) => (x.kind === 'card' || x.kind === 'credit' ? 0 : 1);
+      return rank(a) - rank(b);
+    })
+    .slice(0, 15);
+
+  if (ordered.length === 0) return;
+
+  logger?.info(
+    'gpb',
+    `Точная привязка операций через API v3: запрос истории по ${ordered.length} картам/счетам`
+  );
+
+  for (const acc of ordered) {
+    const rawExtId = extIdMap.get(acc.bankAccountId);
+    if (!rawExtId) continue;
+
+    for (let pageNumber = 1; pageNumber <= 5; pageNumber += 1) {
+      stats.apiAttempted = (stats.apiAttempted || 0) + 1;
+      const bodyClone = JSON.parse(JSON.stringify(template.body));
+      bodyClone.data = bodyClone.data && typeof bodyClone.data === 'object' ? bodyClone.data : {};
+      bodyClone.data.filter =
+        bodyClone.data.filter && typeof bodyClone.data.filter === 'object'
+          ? bodyClone.data.filter
+          : {};
+      bodyClone.data.filter.extIds = [rawExtId];
+      bodyClone.data.pagination = {
+        pageNumber,
+        pageSize: 50,
+      };
+
+      const res = await page
+        .evaluate(
+          async ({ url, headers, body }) => {
+            try {
+              const r = await fetch(url, {
+                method: 'POST',
+                credentials: 'include',
+                headers,
+                body: JSON.stringify(body),
+              });
+              const text = await r.text();
+              let json = null;
+              try {
+                json = text ? JSON.parse(text) : null;
+              } catch {
+                json = null;
+              }
+              return { ok: r.ok, status: r.status, json };
+            } catch (e) {
+              return { ok: false, status: 0, error: String(e?.message || e) };
+            }
+          },
+          { url: parsedUrl.toString(), headers: template.headers || {}, body: bodyClone }
+        )
+        .catch(() => ({ ok: false, status: 0, json: null }));
+
+      stats.apiLastStatus = res?.status ?? 0;
+
+      if (!res?.ok || !res.json || typeof res.json !== 'object') {
+        stats.apiFailed = (stats.apiFailed || 0) + 1;
+        if (res?.status === 401 || res?.status === 403) {
+          logger?.warn(
+            'gpb',
+            `Прямой запрос истории API остановлен (HTTP ${res.status}) — переход к безопасному завершению`
+          );
+          return;
+        }
+        break;
+      }
+
+      stats.apiSucceeded = (stats.apiSucceeded || 0) + 1;
+      const beforeAttributed = rawOperations.filter((o) => o.accountAttributed).length;
+      const beforeLen = rawOperations.length;
+      extractOperationsFromPayload(res.json, rawOperations, accountsMap, config, acc);
+      const afterAttributed = rawOperations.filter((o) => o.accountAttributed).length;
+      const afterLen = rawOperations.length;
+      const deltaOps = Math.max(afterLen - beforeLen, afterAttributed - beforeAttributed);
+      stats.apiReturnedOps = (stats.apiReturnedOps || 0) + deltaOps;
+
+      const pagination = res.json?.data?.pagination;
+      const opsArr =
+        res.json?.data?.operations || res.json?.data?.list || res.json?.data?.items || null;
+      const hasMore =
+        pagination?.isLastPage === false ||
+        (Array.isArray(opsArr) && opsArr.length >= 50 && pagination?.isLastPage !== true);
+      if (!hasMore) {
+        break;
+      }
+      await page.waitForTimeout(260 + Math.floor(Math.random() * 180));
+    }
+    await page.waitForTimeout(240 + Math.floor(Math.random() * 160));
+  }
+}
+
 async function collectPerProductHistoryViaFilter({
   page,
   accounts,
@@ -2707,7 +2945,12 @@ async function collectPerProductHistoryViaFilter({
       }
       const beforeTs = getLastOpsResponseAt();
       setActiveAccount(acc);
-      await optLoc.click({ timeout: 4000 }).catch(() => {});
+      const innerCheckbox = optLoc.locator('input[type="checkbox"]').first();
+      if ((await innerCheckbox.count().catch(() => 0)) > 0) {
+        await innerCheckbox.click({ force: true, timeout: 3000 }).catch(() => optLoc.click({ timeout: 4000 }).catch(() => {}));
+      } else {
+        await optLoc.click({ timeout: 4000 }).catch(() => {});
+      }
       await page.waitForTimeout(350);
       await applyFilterIfButtonVisible();
 

@@ -203,30 +203,100 @@ export function saveDiscoveredAccounts(config, accounts) {
   return clean;
 }
 
+const STALE_DOM_JUNK_RE =
+  /пополнитьперевести|перевестипополнить|пополнить\s+перевести|перевести\s+пополнить/i;
+
+function normalizeNameForDedup(name) {
+  return String(name || '')
+    .replace(/•+\s*\d{4}/g, '')
+    .replace(/\(\s*[A-Z]{3}\s*\)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function isManualAccountId(bankAccountId) {
+  return String(bankAccountId || '').startsWith('gpb-manual-');
+}
+
 /**
  * Объединяет все обнаруженные счета банка с пользовательскими настройками (enabled / fireflyName / accountRole).
+ * При наличии свежего каталога от банка автоматически отсеивает старые дубли из DOM-парсинга
+ * (со склеенными подписями кнопок вроде «ПополнитьПеревести» или с тем же last4/именем).
  */
 export function mergeAccountsWithMappings(discovered, savedMappings) {
-  const mapById = new Map(savedMappings.map((m) => [m.bankAccountId, m]));
+  const safeDiscovered = Array.isArray(discovered) ? discovered : [];
+  const safeSaved = Array.isArray(savedMappings) ? savedMappings : [];
+  const mapById = new Map(safeSaved.map((m) => [m.bankAccountId, m]));
   const result = [];
   const addedIds = new Set();
 
-  for (const acc of discovered) {
-    const saved = mapById.get(acc.bankAccountId);
+  // Индексируем свежие продукты от API банка для отсева старых DOM-дубликатов
+  const discoveredCardLast4 = new Map();
+  const discoveredByNormName = new Map();
+  for (const acc of safeDiscovered) {
+    if ((acc.kind === 'card' || acc.kind === 'credit') && acc.last4) {
+      discoveredCardLast4.set(acc.last4, acc);
+    }
+    const norm = normalizeNameForDedup(acc.bankName);
+    if (norm) {
+      discoveredByNormName.set(norm, acc);
+    }
+  }
+
+  // Переносим пользовательские флаги (enabled / accountRole и чистое имя) со старых дублей на реальную запись
+  const fallbackPrefByDiscoveredId = new Map();
+  if (safeDiscovered.length > 0) {
+    for (const saved of safeSaved) {
+      if (mapById.has(saved.bankAccountId) && safeDiscovered.some((d) => d.bankAccountId === saved.bankAccountId)) {
+        continue;
+      }
+      if (isManualAccountId(saved.bankAccountId)) continue;
+      let target = null;
+      if ((saved.kind === 'card' || saved.kind === 'credit') && saved.last4) {
+        target = discoveredCardLast4.get(saved.last4) || null;
+      }
+      if (!target) {
+        const norm = normalizeNameForDedup(saved.bankName);
+        if (norm) target = discoveredByNormName.get(norm) || null;
+      }
+      if (target && !fallbackPrefByDiscoveredId.has(target.bankAccountId)) {
+        fallbackPrefByDiscoveredId.set(target.bankAccountId, saved);
+      }
+    }
+  }
+
+  for (const acc of safeDiscovered) {
+    const saved = mapById.get(acc.bankAccountId) || fallbackPrefByDiscoveredId.get(acc.bankAccountId);
     addedIds.add(acc.bankAccountId);
+    const savedName = saved?.fireflyName || '';
+    const useCleanSavedName =
+      savedName && !STALE_DOM_JUNK_RE.test(savedName) && (mapById.has(acc.bankAccountId) || !STALE_DOM_JUNK_RE.test(saved?.bankName || ''));
     result.push({
       ...acc,
-      fireflyName: saved?.fireflyName || acc.fireflyName || acc.bankName,
+      fireflyName: useCleanSavedName ? savedName : acc.fireflyName || acc.bankName,
       accountRole: saved?.accountRole || acc.accountRole,
-      enabled: saved ? saved.enabled : acc.enabled !== false,
+      enabled: saved ? saved.enabled !== false : acc.enabled !== false,
     });
   }
 
-  // Сохраняем также счета, добавленные пользователем вручную или временно не вернувшиеся в ответе банка
-  for (const saved of savedMappings) {
-    if (!addedIds.has(saved.bankAccountId)) {
-      result.push(saved);
+  // Сохраняем счета, добавленные пользователем вручную, и отбрасываем устаревшие DOM-дубликаты
+  for (const saved of safeSaved) {
+    if (addedIds.has(saved.bankAccountId)) continue;
+    const isManual = isManualAccountId(saved.bankAccountId);
+    if (!isManual && safeDiscovered.length > 0) {
+      if (STALE_DOM_JUNK_RE.test(saved.bankName) || STALE_DOM_JUNK_RE.test(saved.fireflyName)) {
+        continue;
+      }
+      if ((saved.kind === 'card' || saved.kind === 'credit') && saved.last4 && discoveredCardLast4.has(saved.last4)) {
+        continue;
+      }
+      const norm = normalizeNameForDedup(saved.bankName);
+      if (norm && discoveredByNormName.has(norm)) {
+        continue;
+      }
     }
+    result.push(saved);
   }
 
   return result;

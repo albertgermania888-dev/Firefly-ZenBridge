@@ -736,6 +736,9 @@ export function renderAddonWebUi() {
         if (info.hasSavedSession) {
           parts.push('Сессия сохранена в gpb-session.enc (' + formatShortTime(info.savedAt) + ')');
           parts.push('cookies: ' + (info.cookiesCount || 0) + ', local: ' + (info.localStorageKeys || 0) + ', session: ' + (info.sessionStorageKeys || 0));
+          if (info.maxCookieExpiryDays > 0) {
+            parts.push('долгоживущих (>24ч): ' + (info.longLivedCookiesCount || 0) + ', макс. срок: ' + info.maxCookieExpiryDays + ' дн.');
+          }
         }
         parts.push('браузер в памяти: ' + (info.warmBrowserAlive ? 'активен (keep-alive раз в 10 мин)' : 'выгружен'));
         if (info.lastKeepAliveAt) {
@@ -781,7 +784,7 @@ export function renderAddonWebUi() {
             warnEl.style.display = 'block';
             warnEl.textContent =
               'Внимание: ' + meta.unattributed + ' из ' + meta.total +
-              ' операций пришли из общей ленты ГПБ без ID карты/счёта (фильтр «Карты и счета» не сопоставил все продукты). Из-за этого переводы между счетами могут отображаться как отдельные доход и расход — скачайте свежий отчёт отладки.';
+              ' операций пришли из общей ленты ГПБ без ID карты/счёта (прямой фильтр ГПБ API v3 не сопоставил все продукты). Из-за этого переводы между счетами могут отображаться как отдельные доход и расход — скачайте свежий отчёт отладки.';
           } else {
             warnEl.style.display = 'none';
             warnEl.textContent = '';
