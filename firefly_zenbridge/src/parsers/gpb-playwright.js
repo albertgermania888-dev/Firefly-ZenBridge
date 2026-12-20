@@ -90,6 +90,234 @@ function writePrivateFile(filePath, content) {
   }
 }
 
+// --- Persistent encrypted GPB session snapshot + warm Chromium context ---
+const warmGpb = {
+  context: null,
+  page: null,
+  profileDir: '',
+  userAgentUsed: '',
+  browserVersion: '',
+  savedAt: null,
+};
+
+function getSessionFilePath(config) {
+  return path.join(config.dataDir, 'gpb-session.enc');
+}
+
+function getSessionMetaPath(config) {
+  return path.join(config.dataDir, 'gpb-session-meta.json');
+}
+
+function getMasterKey(config) {
+  const keyPath = path.join(config.dataDir, '.master.key');
+  if (!fs.existsSync(keyPath)) return null;
+  try {
+    const buf = Buffer.from(fs.readFileSync(keyPath, 'utf8').trim(), 'hex');
+    return buf.length === 32 ? buf : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveEncryptedGpbSession(config, payload, logger) {
+  const key = getMasterKey(config);
+  if (!key) return false;
+  try {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const plain = Buffer.from(JSON.stringify(payload), 'utf8');
+    const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const envelope = {
+      v: 1,
+      alg: 'aes-256-gcm',
+      iv: iv.toString('base64'),
+      tag: tag.toString('base64'),
+      data: encrypted.toString('base64'),
+      savedAt: payload.savedAt,
+    };
+    writePrivateFile(getSessionFilePath(config), JSON.stringify(envelope));
+    const originsCount = Object.keys(payload.origins || {}).length;
+    const ssCount = Object.values(payload.origins || {}).reduce(
+      (acc, o) => acc + Object.keys(o?.sessionStorage || {}).length,
+      0
+    );
+    const lsCount = Object.values(payload.origins || {}).reduce(
+      (acc, o) => acc + Object.keys(o?.localStorage || {}).length,
+      0
+    );
+    writePrivateFile(
+      getSessionMetaPath(config),
+      JSON.stringify(
+        {
+          savedAt: payload.savedAt,
+          cookiesCount: (payload.cookies || []).length,
+          originsCount,
+          localStorageKeys: lsCount,
+          sessionStorageKeys: ssCount,
+        },
+        null,
+        2
+      )
+    );
+    warmGpb.savedAt = payload.savedAt;
+    logger?.debug(
+      'gpb',
+      `Зашифрованная сессия сохранена (cookies=${(payload.cookies || []).length}, localStorage=${lsCount}, sessionStorage=${ssCount})`
+    );
+    return true;
+  } catch (err) {
+    logger?.warn('gpb', `Не удалось сохранить сессию ГПБ: ${err.message}`);
+    return false;
+  }
+}
+
+function loadEncryptedGpbSession(config, logger) {
+  const filePath = getSessionFilePath(config);
+  const key = getMasterKey(config);
+  if (!key || !fs.existsSync(filePath)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(raw.iv, 'base64')
+    );
+    decipher.setAuthTag(Buffer.from(raw.tag, 'base64'));
+    const plain = Buffer.concat([
+      decipher.update(Buffer.from(raw.data, 'base64')),
+      decipher.final(),
+    ]).toString('utf8');
+    const parsed = JSON.parse(plain);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (err) {
+    logger?.warn('gpb', `Не удалось расшифровать сохранённую сессию ГПБ: ${err.message}`);
+    return null;
+  }
+}
+
+export function getGpbSessionInfo(config) {
+  const metaPath = getSessionMetaPath(config);
+  let meta = null;
+  if (fs.existsSync(metaPath)) {
+    try {
+      meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    } catch {
+      meta = null;
+    }
+  }
+  const hasEncryptedFile = fs.existsSync(getSessionFilePath(config));
+  const warmAlive = Boolean(
+    warmGpb.context && warmGpb.page && !warmGpb.page.isClosed()
+  );
+  return {
+    hasSavedSession: hasEncryptedFile,
+    savedAt: meta?.savedAt || warmGpb.savedAt || null,
+    cookiesCount: meta?.cookiesCount || 0,
+    localStorageKeys: meta?.localStorageKeys || 0,
+    sessionStorageKeys: meta?.sessionStorageKeys || 0,
+    warmBrowserAlive: warmAlive,
+  };
+}
+
+function removeStaleChromiumLocks(profileDir) {
+  for (const name of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) {
+    const p = path.join(profileDir, name);
+    try {
+      if (fs.existsSync(p) || fs.lstatSync(p)) {
+        fs.rmSync(p, { force: true });
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function captureAndPersistSession(context, page, config, logger) {
+  if (!context) return false;
+  try {
+    const allCookies = await context.cookies().catch(() => []);
+    const gpbCookies = allCookies.filter((c) => {
+      const d = String(c.domain || '').replace(/^\./, '').toLowerCase();
+      return GPB_ALLOWED_HOST.test(d);
+    });
+
+    const origins = {};
+    if (page && !page.isClosed()) {
+      const originDump = await page
+        .evaluate(() => {
+          const readStore = (store) => {
+            const out = {};
+            try {
+              for (let i = 0; i < store.length; i += 1) {
+                const k = store.key(i);
+                if (!k || k === '__zb_restored') continue;
+                const v = store.getItem(k);
+                if (typeof v === 'string' && v.length <= 200_000) {
+                  out[k] = v;
+                }
+              }
+            } catch {
+              // ignore
+            }
+            return out;
+          };
+          return {
+            origin: window.location.origin,
+            localStorage: readStore(window.localStorage),
+            sessionStorage: readStore(window.sessionStorage),
+          };
+        })
+        .catch(() => null);
+
+      if (originDump?.origin && originDump.origin.startsWith('https://')) {
+        try {
+          if (GPB_ALLOWED_HOST.test(new URL(originDump.origin).hostname)) {
+            origins[originDump.origin] = {
+              localStorage: originDump.localStorage,
+              sessionStorage: originDump.sessionStorage,
+            };
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (gpbCookies.length === 0 && Object.keys(origins).length === 0) {
+      return false;
+    }
+
+    return saveEncryptedGpbSession(
+      config,
+      {
+        savedAt: new Date().toISOString(),
+        cookies: gpbCookies,
+        origins,
+      },
+      logger
+    );
+  } catch (err) {
+    logger?.warn('gpb', `Ошибка снимка сессии: ${err.message}`);
+    return false;
+  }
+}
+
+export async function closeWarmGpbSession(config, logger, saveBeforeClose = true) {
+  if (!warmGpb.context) return;
+  try {
+    if (saveBeforeClose && config) {
+      await captureAndPersistSession(warmGpb.context, warmGpb.page, config, logger);
+    }
+    await warmGpb.context.close().catch(() => {});
+    logger?.info('gpb', 'Тёплая сессия Chromium корректно закрыта и сохранена');
+  } finally {
+    warmGpb.context = null;
+    warmGpb.page = null;
+    warmGpb.profileDir = '';
+  }
+}
+
 async function clickContinueButton(page) {
   const submitBtn = page
     .locator(
@@ -323,12 +551,28 @@ export async function runGpbPlaywright({
 
   const latestShotPath = path.join(config.debugDir, 'gpb_latest.png');
   const latestReportPath = path.join(config.debugDir, 'report_latest.json');
+  const lastOkReportPath = path.join(config.debugDir, 'report_last_ok.json');
   const latestHtmlPath = path.join(config.debugDir, 'gpb_dom_latest.html');
 
-  const entryUrl = resolveSafeEntryUrl(config.gpbEntryUrl);
+  const hasSavedSnapshot = fs.existsSync(getSessionFilePath(config));
+  const entryUrl =
+    !interactive && hasSavedSnapshot
+      ? 'https://ib.online.gpb.ru/'
+      : resolveSafeEntryUrl(config.gpbEntryUrl);
   const capturedEndpoints = [];
   const schemaSamples = {};
   const accountsMap = new Map();
+  const extractStats = {
+    cardsSeen: 0,
+    cardsActive: 0,
+    cardsSkippedInactive: 0,
+    cardsSkippedExpired: 0,
+    accountsSeen: 0,
+    accountsActive: 0,
+    depositsSeen: 0,
+    depositsActive: 0,
+    skippedInactiveOther: 0,
+  };
   const rawOperations = [];
   const networkTrace = [];
   const blockedHosts = {};
@@ -347,10 +591,17 @@ export async function runGpbPlaywright({
   let fatalError = null;
   let finalUrl = entryUrl;
   let dateWindowInfo = null;
+  let reusedWarmBrowser = false;
+  let restoredSessionSnapshot = false;
+  let shouldKeepWarm = false;
   const authStepsDone = [];
 
   let context = null;
   let page = null;
+  let onConsole = null;
+  let onPageError = null;
+  let onRequestFailed = null;
+  let onResponse = null;
 
   const saveScreenshot = async (label) => {
     if (!page || (!config.saveDebugScreenshots && !dumpOnly && !interactive)) return null;
@@ -459,6 +710,13 @@ export async function runGpbPlaywright({
         blockedThirdParty,
         networkRequestsRecorded: networkTrace.length,
       },
+      session: {
+        reusedWarmBrowser,
+        restoredSessionSnapshot,
+        keptWarm: shouldKeepWarm,
+        ...getGpbSessionInfo(config),
+      },
+      extractStats,
       dateWindow: dateWindowInfo,
       blockedHosts,
       authStepsDone,
@@ -470,7 +728,11 @@ export async function runGpbPlaywright({
       networkTrace: networkTrace.slice(0, 150),
       recentLogs: typeof logger.getRecentLogs === 'function' ? logger.getRecentLogs().slice(0, 60) : [],
     };
-    writePrivateFile(latestReportPath, JSON.stringify(report, null, 2));
+    const serialized = JSON.stringify(report, null, 2);
+    writePrivateFile(latestReportPath, serialized);
+    if (diagnosis === 'OK' || Object.keys(schemaSamples).length > 0) {
+      writePrivateFile(lastOkReportPath, serialized);
+    }
     return report;
   };
 
@@ -514,56 +776,150 @@ export async function runGpbPlaywright({
       }
     }
 
-    // Получаем реальную версию Chromium, чтобы убрать маркер HeadlessChrome без расхождения версий
-    context = await chromium.launchPersistentContext(profileDir, contextOptions);
-    browserVersion = context.browser()?.version() || '';
-    const chromeMajor = browserVersion.split('.')[0] || '131';
-    userAgentUsed = `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
+    // Переиспользуем тёплый авторизованный браузер, если он уже открыт в памяти
+    if (
+      warmGpb.context &&
+      warmGpb.page &&
+      !warmGpb.page.isClosed() &&
+      warmGpb.profileDir === profileDir
+    ) {
+      context = warmGpb.context;
+      page = warmGpb.page;
+      userAgentUsed = warmGpb.userAgentUsed;
+      browserVersion = warmGpb.browserVersion;
+      reusedWarmBrowser = true;
+      logger.info('gpb', 'Используется активная тёплая сессия Chromium (без повторного входа)');
+    } else {
+      removeStaleChromiumLocks(profileDir);
+      // Получаем реальную версию Chromium, чтобы убрать маркер HeadlessChrome без расхождения версий
+      context = await chromium.launchPersistentContext(profileDir, contextOptions);
+      browserVersion = context.browser()?.version() || '';
+      const chromeMajor = browserVersion.split('.')[0] || '131';
+      userAgentUsed = `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
 
-    // Скрываем признаки автоматизации до выполнения скриптов банка
-    await context.addInitScript(() => {
-      try {
-        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-        Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] });
-        if (!window.chrome) {
-          window.chrome = { runtime: {} };
+      // Скрываем признаки автоматизации до выполнения скриптов банка
+      await context.addInitScript(() => {
+        try {
+          Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+          Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] });
+          if (!window.chrome) {
+            window.chrome = { runtime: {} };
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
-      }
-    });
-
-    page = context.pages()[0] || (await context.newPage());
-    page.setDefaultTimeout(25000);
-
-    // Переопределяем User-Agent на уровне CDP, чтобы убрать HeadlessChrome из заголовков
-    try {
-      const cdp = await context.newCDPSession(page);
-      await cdp.send('Network.setUserAgentOverride', {
-        userAgent: userAgentUsed,
-        acceptLanguage: 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
-        platform: 'Linux x86_64',
       });
-    } catch {
-      // ignore if CDP override unsupported
+
+      // Восстанавливаем зашифрованный снимок cookies + localStorage + sessionStorage (переживает перезапуск/обновление аддона)
+      const savedSnapshot = loadEncryptedGpbSession(config, logger);
+      if (savedSnapshot) {
+        if (Array.isArray(savedSnapshot.cookies) && savedSnapshot.cookies.length > 0) {
+          await context.addCookies(savedSnapshot.cookies).catch((err) => {
+            logger.warn('gpb', `Часть cookies не восстановилась: ${err.message}`);
+          });
+        }
+        const origins = savedSnapshot.origins || {};
+        if (Object.keys(origins).length > 0) {
+          await context.addInitScript((originMap) => {
+            try {
+              if (window.sessionStorage.getItem('__zb_restored') === '1') return;
+              const entry = originMap[window.location.origin];
+              if (!entry) return;
+              if (entry.localStorage && typeof entry.localStorage === 'object') {
+                for (const [k, v] of Object.entries(entry.localStorage)) {
+                  if (window.localStorage.getItem(k) === null) {
+                    window.localStorage.setItem(k, String(v));
+                  }
+                }
+              }
+              if (entry.sessionStorage && typeof entry.sessionStorage === 'object') {
+                for (const [k, v] of Object.entries(entry.sessionStorage)) {
+                  if (window.sessionStorage.getItem(k) === null) {
+                    window.sessionStorage.setItem(k, String(v));
+                  }
+                }
+              }
+              window.sessionStorage.setItem('__zb_restored', '1');
+            } catch {
+              // ignore
+            }
+          }, origins);
+        }
+        restoredSessionSnapshot = true;
+        logger.info(
+          'gpb',
+          `Восстановлена зашифрованная сессия ГПБ от ${String(savedSnapshot.savedAt || '').slice(0, 19).replace('T', ' ')} (cookies=${(savedSnapshot.cookies || []).length})`
+        );
+      }
+
+      page = context.pages()[0] || (await context.newPage());
+      page.setDefaultTimeout(25000);
+
+      // Переопределяем User-Agent на уровне CDP, чтобы убрать HeadlessChrome из заголовков
+      try {
+        const cdp = await context.newCDPSession(page);
+        await cdp.send('Network.setUserAgentOverride', {
+          userAgent: userAgentUsed,
+          acceptLanguage: 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+          platform: 'Linux x86_64',
+        });
+      } catch {
+        // ignore if CDP override unsupported
+      }
+
+      // Жёсткий сетевой экран: пропускаем только Газпромбанк (вешается один раз на контекст)
+      await page.route('**/*', (route) => {
+        const req = route.request();
+        const reqUrl = req.url();
+        if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || reqUrl.startsWith('about:')) {
+          return route.continue();
+        }
+        let parsed = null;
+        try {
+          parsed = new URL(reqUrl);
+        } catch {
+          parsed = null;
+        }
+        if (parsed && parsed.protocol === 'https:' && GPB_ALLOWED_HOST.test(parsed.hostname)) {
+          return route.continue();
+        }
+        blockedThirdParty += 1;
+        const host = parsed?.hostname || 'invalid-url';
+        blockedHosts[host] = (blockedHosts[host] || 0) + 1;
+        if (networkTrace.length < 150) {
+          networkTrace.push({
+            method: req.method(),
+            status: 0,
+            host,
+            url: sanitizeUrlForDebug(reqUrl),
+            resourceType: req.resourceType(),
+            blocked: true,
+          });
+        }
+        return route.abort('blockedbyclient');
+      });
+
+      warmGpb.context = context;
+      warmGpb.page = page;
+      warmGpb.profileDir = profileDir;
+      warmGpb.userAgentUsed = userAgentUsed;
+      warmGpb.browserVersion = browserVersion;
     }
 
-    page.on('console', (msg) => {
+    onConsole = (msg) => {
       if (consoleMessages.length < 60 && ['error', 'warning'].includes(msg.type())) {
         consoleMessages.push({
           type: msg.type(),
           text: logger.redact(msg.text()).slice(0, 300),
         });
       }
-    });
-
-    page.on('pageerror', (err) => {
+    };
+    onPageError = (err) => {
       if (pageErrors.length < 30) {
         pageErrors.push(logger.redact(err.message).slice(0, 300));
       }
-    });
-
-    page.on('requestfailed', (req) => {
+    };
+    onRequestFailed = (req) => {
       if (networkTrace.length < 150) {
         let host = '';
         try {
@@ -581,42 +937,8 @@ export async function runGpbPlaywright({
           error: req.failure()?.errorText || 'failed',
         });
       }
-    });
-
-    // Жёсткий сетевой экран: пропускаем только Газпромбанк, но логируем заблокированные хосты для отладки
-    await page.route('**/*', (route) => {
-      const req = route.request();
-      const reqUrl = req.url();
-      if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || reqUrl.startsWith('about:')) {
-        return route.continue();
-      }
-      let parsed = null;
-      try {
-        parsed = new URL(reqUrl);
-      } catch {
-        parsed = null;
-      }
-      if (parsed && parsed.protocol === 'https:' && GPB_ALLOWED_HOST.test(parsed.hostname)) {
-        return route.continue();
-      }
-      blockedThirdParty += 1;
-      const host = parsed?.hostname || 'invalid-url';
-      blockedHosts[host] = (blockedHosts[host] || 0) + 1;
-      if (networkTrace.length < 150) {
-        networkTrace.push({
-          method: req.method(),
-          status: 0,
-          host,
-          url: sanitizeUrlForDebug(reqUrl),
-          resourceType: req.resourceType(),
-          blocked: true,
-        });
-      }
-      return route.abort('blockedbyclient');
-    });
-
-    // Перехват JSON-ответов API банка и запись обезличенной сетевой трассы
-    page.on('response', async (response) => {
+    };
+    onResponse = async (response) => {
       try {
         const resUrl = response.url();
         let parsedUrl;
@@ -664,7 +986,7 @@ export async function runGpbPlaywright({
             schemaSamples[pathHint] = extractSchemaSample(json, 5);
           }
           if (['cards', 'accounts', 'deposits'].includes(endpointKind)) {
-            extractAccountsFromPayload(json, accountsMap, config, endpointKind);
+            extractAccountsFromPayload(json, accountsMap, config, endpointKind, extractStats);
           }
           if (endpointKind === 'operations' || endpointKind === 'generic') {
             extractOperationsFromPayload(json, rawOperations, accountsMap, config);
@@ -673,9 +995,19 @@ export async function runGpbPlaywright({
       } catch {
         // Игнорируем потоковые/прерванные ответы
       }
-    });
+    };
 
-    logger.info('gpb', `Открытие ${entryUrl} (маскировка HeadlessChrome + блокировка 3-х лиц)...`);
+    page.on('console', onConsole);
+    page.on('pageerror', onPageError);
+    page.on('requestfailed', onRequestFailed);
+    page.on('response', onResponse);
+
+    logger.info(
+      'gpb',
+      reusedWarmBrowser
+        ? `Обновление данных в открытой сессии ${entryUrl}...`
+        : `Открытие ${entryUrl} (маскировка HeadlessChrome + блокировка 3-х лиц)...`
+    );
     let navRes = null;
     try {
       navRes = await page.goto(entryUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -953,6 +1285,17 @@ export async function runGpbPlaywright({
       logger.warn('gpb', fatalError);
     }
 
+    if (!postAuthState.isLoginUrl && accountsMap.size < 2) {
+      // Переходим в раздел «Деньги» (или главную), чтобы банк гарантированно прислал card/list, account/list и deposit/list
+      const moneyLink = page
+        .locator('a:has-text("Деньги"), button:has-text("Деньги"), a:has-text("Главный")')
+        .first();
+      if (await moneyLink.isVisible().catch(() => false)) {
+        await moneyLink.click().catch(() => {});
+        await page.waitForTimeout(3000);
+      }
+    }
+
     if (accountsMap.size === 0 && !postAuthState.isLoginUrl) {
       await scrapeProductsDomFallback(page, accountsMap, config);
     }
@@ -1016,6 +1359,12 @@ export async function runGpbPlaywright({
       diagnosis = 'NO_DATA_EXTRACTED';
     }
 
+    // Если вход подтверждён — сохраняем зашифрованный снимок сессии и держим браузер тёплым!
+    if (diagnosis === 'OK' && !postAuthState.isLoginUrl) {
+      await captureAndPersistSession(context, page, config, logger);
+      shouldKeepWarm = true;
+    }
+
     let dumpFile = null;
     if (dumpOnly) {
       dumpFile = path.join(config.debugDir, 'gpb_structure_latest.json');
@@ -1028,6 +1377,7 @@ export async function runGpbPlaywright({
             mainNavStatus,
             diagnosis,
             dateWindow: dateWindowInfo,
+            extractStats,
             blockedThirdPartyRequests: blockedThirdParty,
             blockedHosts,
             endpoints: capturedEndpoints,
@@ -1051,7 +1401,7 @@ export async function runGpbPlaywright({
 
     logger.info(
       'gpb',
-      `Сессия завершена: статус=${mainNavStatus ?? '?'}, диагноз=${diagnosis}, счетов/карт=${discoveredAccounts.length}, операций=${finalOperations.length} (всего найдено=${rawOperations.length}, период=${lookbackDays} дн.), заблокировано 3-х лиц=${blockedThirdParty}`
+      `Сессия завершена: статус=${mainNavStatus ?? '?'}, диагноз=${diagnosis}, счетов/карт=${discoveredAccounts.length} (акт. карт=${extractStats.cardsActive}/${extractStats.cardsSeen}, отсеяно неакт/истек=${extractStats.cardsSkippedInactive + extractStats.cardsSkippedExpired}, счетов=${extractStats.accountsActive}, вкладов=${extractStats.depositsActive}), операций=${finalOperations.length} (период=${lookbackDays} дн.), тёплая сессия=${shouldKeepWarm ? 'да' : 'нет'}`
     );
 
     return {
@@ -1060,11 +1410,13 @@ export async function runGpbPlaywright({
       diagnosis,
       mainNavStatus,
       dateWindow: dateWindowInfo,
+      extractStats,
       accounts: discoveredAccounts,
       transactions: finalOperations,
       endpoints: capturedEndpoints,
       blockedThirdParty,
       dumpFile,
+      sessionInfo: getGpbSessionInfo(config),
     };
   } catch (err) {
     fatalError = fatalError || err.message;
@@ -1072,22 +1424,37 @@ export async function runGpbPlaywright({
     await captureDomDiagnostics();
     throw err;
   } finally {
+    if (page && !page.isClosed()) {
+      if (onConsole) page.off('console', onConsole);
+      if (onPageError) page.off('pageerror', onPageError);
+      if (onRequestFailed) page.off('requestfailed', onRequestFailed);
+      if (onResponse) page.off('response', onResponse);
+    }
     writeDebugReport();
-    if (context) {
+    if (context && !shouldKeepWarm) {
+      if (warmGpb.context === context) {
+        warmGpb.context = null;
+        warmGpb.page = null;
+        warmGpb.profileDir = '';
+      }
       await context.close().catch(() => {});
     }
   }
 }
 
-export function clearGpbSession(config, logger) {
+export async function clearGpbSession(config, logger) {
+  await closeWarmGpbSession(config, logger, false);
   const profileDir = path.join(config.profilesDir, 'gazprombank');
   const zenFile = path.join(config.zenStorageDir, 'gazprombank.json');
   const targets = [
     profileDir,
     zenFile,
+    getSessionFilePath(config),
+    getSessionMetaPath(config),
     path.join(config.debugDir, 'gpb_latest.png'),
     path.join(config.debugDir, 'gpb_structure_latest.json'),
     path.join(config.debugDir, 'report_latest.json'),
+    path.join(config.debugDir, 'report_last_ok.json'),
     path.join(config.debugDir, 'gpb_dom_latest.html'),
   ];
 
@@ -1102,7 +1469,8 @@ export function clearGpbSession(config, logger) {
   } catch {
     // ignore
   }
-  logger.info('gpb', 'Сессия, профиль Chromium и локальные отладочные файлы удалены');
+  warmGpb.savedAt = null;
+  logger.info('gpb', 'Сессия, зашифрованный снимок, профиль Chromium и отладочные файлы удалены');
 }
 
 const IGNORED_ENDPOINT_RE =
@@ -1213,12 +1581,17 @@ function extractLast4(node) {
   if (!node || typeof node !== 'object') return '';
   const candidates = [
     node.maskedNumber,
-    node.cardNumber,
+    node.maskedPan,
+    node.numberMasked,
     node.panMasked,
+    node.cardMask,
+    node.accountMask,
+    node.cardNumber,
     node.accountNumber,
     node.number,
     node.last4,
     node.lastDigits,
+    node.tail,
     node.suffix,
     node.shortNumber,
     node.title,
@@ -1291,13 +1664,110 @@ function extractCurrency(raw, fallback = 'RUB') {
   return /^[A-Z]{3}$/.test(upper) ? upper : 'RUB';
 }
 
-export function extractAccountsFromPayload(payload, accountsMap, config, endpointKind = 'generic') {
+export function isCardExpired(node, now = new Date()) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.isExpired === true || node.expired === true) return true;
+  const raw =
+    node.expDate ||
+    node.expireDate ||
+    node.expiryDate ||
+    node.expirationDate ||
+    node.validThru ||
+    node.validUntil ||
+    node.endDate ||
+    node.closeDate ||
+    node.closedAt ||
+    node.validityDate;
+  if (!raw) return false;
+  const str = pickText(raw);
+  if (!str) return false;
+
+  const nowYear = now.getUTCFullYear();
+  const nowMonth = now.getUTCMonth() + 1;
+
+  // Format MM/YY or MM/YYYY
+  const mmyy = str.match(/^(\d{1,2})\s*[\/.\-]\s*(\d{2}|\d{4})$/);
+  if (mmyy) {
+    const mm = Number(mmyy[1]);
+    const yy = Number(mmyy[2]) < 100 ? 2000 + Number(mmyy[2]) : Number(mmyy[2]);
+    if (mm >= 1 && mm <= 12) {
+      return yy < nowYear || (yy === nowYear && mm < nowMonth);
+    }
+  }
+  // Format YYYY-MM
+  const yyyymm = str.match(/^(\d{4})-(\d{2})$/);
+  if (yyyymm) {
+    const yy = Number(yyyymm[1]);
+    const mm = Number(yyyymm[2]);
+    if (mm >= 1 && mm <= 12) {
+      return yy < nowYear || (yy === nowYear && mm < nowMonth);
+    }
+  }
+  // Full ISO/date string
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    // Compare end-of-day UTC
+    return parsed.getTime() < now.getTime() - 86400_000;
+  }
+  return false;
+}
+
+export function isProductInactive(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (
+    node.isActive === false ||
+    node.active === false ||
+    node.isClosed === true ||
+    node.closed === true ||
+    node.isArchived === true ||
+    node.archived === true ||
+    node.isHidden === true ||
+    node.hidden === true ||
+    node.isBlocked === true ||
+    node.blocked === true ||
+    node.isVisible === false
+  ) {
+    return true;
+  }
+  const statusFields = [
+    node.status,
+    node.statusName,
+    node.statusDescription,
+    node.state,
+    node.stateName,
+    node.cardStatus,
+    node.accountStatus,
+    node.depositStatus,
+    node.statusCode,
+    node.processingStatus,
+    node.activityStatus,
+    node.lifeCycleStatus,
+  ];
+  const combined = statusFields
+    .map((v) => pickText(v) || (typeof v === 'string' ? v : ''))
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  if (!combined) return false;
+  return /\b(closed|expired|blocked|inactive|archived|terminated|cancelled|canceled|reissued|disabled|not_active|frozen|freeze|deleted|lost|stolen)\b|закрыт|ист[её]к|заблок|неактив|архив|аннулир|перевыпущ|утерян/.test(
+    combined
+  );
+}
+
+export function extractAccountsFromPayload(
+  payload,
+  accountsMap,
+  config,
+  endpointKind = 'generic',
+  extractStats = null
+) {
   if (endpointKind === 'ignore' || endpointKind === 'operations') return;
   const candidates = [];
 
-  const isClosedProduct = (node) => {
-    const statusText = `${pickText(node.status)} ${pickText(node.state)} ${pickText(node.cardStatus)}`.toLowerCase();
-    return /closed|blocked_forever|archived|закрыт|архив/.test(statusText);
+  const bump = (field) => {
+    if (extractStats && field in extractStats) {
+      extractStats[field] += 1;
+    }
   };
 
   const walk = (node, depth = 0) => {
@@ -1310,27 +1780,61 @@ export function extractAccountsFromPayload(payload, accountsMap, config, endpoin
 
     const rawName =
       pickText(node.alias) ||
+      pickText(node.customName) ||
+      pickText(node.userName) ||
       pickText(node.displayName) ||
       pickText(node.productName) ||
       pickText(node.cardName) ||
       pickText(node.accountName) ||
+      pickText(node.depositName) ||
       pickText(node.shortName) ||
+      pickText(node.longName) ||
+      pickText(node.designName) ||
+      pickText(node.tariffName) ||
+      pickText(node.product?.name) ||
+      pickText(node.product?.title) ||
       pickText(node.title) ||
-      pickText(node.name);
+      pickText(node.name) ||
+      pickText(node.label) ||
+      pickText(node.caption);
 
     const balObj =
       node.balance ??
       node.availableBalance ??
       node.accountBalance ??
+      node.cardBalance ??
+      node.totalBalance ??
+      node.currentBalance ??
+      node.actualBalance ??
+      node.availableAmount ??
+      node.availableSum ??
       node.ownFunds ??
+      node.ownAmount ??
       node.rest ??
-      node.currentBalance;
+      node.currentAmount ??
+      node.amount ??
+      node.sum;
     const balanceVal = parseNumericAmount(balObj);
     const hasBalance = Number.isFinite(balanceVal);
     const last4 = extractLast4(node);
-    const rawId = node.extId || node.productId || node.accountId || node.cardId || node.id || '';
+    const rawId =
+      node.extId ||
+      node.productId ||
+      node.accountId ||
+      node.cardId ||
+      node.depositId ||
+      node.id ||
+      '';
     const hasRealProductId = Boolean(
-      node.extId || node.productId || node.accountNumber || node.maskedNumber || node.cardNumber || node.panMasked || last4
+      node.extId ||
+        node.productId ||
+        node.accountNumber ||
+        node.maskedNumber ||
+        node.maskedPan ||
+        node.cardNumber ||
+        node.panMasked ||
+        node.contractNumber ||
+        last4
     );
     const isTxLike = Boolean(node.operationDate || node.transDate || node.merchant || node.operationId);
 
@@ -1340,9 +1844,25 @@ export function extractAccountsFromPayload(payload, accountsMap, config, endpoin
       !isTxLike &&
       (hasBalance || (['cards', 'accounts', 'deposits'].includes(endpointKind) && hasRealProductId && rawId))
     ) {
-      if (!isClosedProduct(node)) {
-        candidates.push({ node, rawName, balObj, balanceVal, hasBalance, last4, rawId });
+      if (endpointKind === 'cards') bump('cardsSeen');
+      else if (endpointKind === 'accounts') bump('accountsSeen');
+      else if (endpointKind === 'deposits') bump('depositsSeen');
+
+      const expired = isCardExpired(node);
+      const inactive = isProductInactive(node);
+
+      if (expired) {
+        if (endpointKind === 'cards') bump('cardsSkippedExpired');
+        else bump('skippedInactiveOther');
+        return;
       }
+      if (inactive) {
+        if (endpointKind === 'cards') bump('cardsSkippedInactive');
+        else bump('skippedInactiveOther');
+        return;
+      }
+
+      candidates.push({ node, rawName, balObj, balanceVal, hasBalance, last4, rawId });
       // Не спускаемся внутрь уже распознанного продукта, чтобы не цеплять вложенные тарифы/бонусы
       return;
     }
@@ -1377,6 +1897,10 @@ export function extractAccountsFromPayload(payload, accountsMap, config, endpoin
     if (!isReadableName(bankName)) continue;
 
     const bankAccountId = buildBankAccountId(rawId, kind, last4, bankName);
+    if (endpointKind === 'cards' && !accountsMap.has(bankAccountId)) bump('cardsActive');
+    else if (endpointKind === 'accounts' && !accountsMap.has(bankAccountId)) bump('accountsActive');
+    else if (endpointKind === 'deposits' && !accountsMap.has(bankAccountId)) bump('depositsActive');
+
     accountsMap.set(bankAccountId, {
       bankAccountId,
       bankName,

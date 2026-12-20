@@ -6,7 +6,12 @@ import {
   saveDiscoveredAccounts,
 } from './config.js';
 import { normalizeTransactionsLocally } from './normalizer.js';
-import { clearGpbSession, runGpbPlaywright } from './parsers/gpb-playwright.js';
+import {
+  clearGpbSession,
+  closeWarmGpbSession,
+  getGpbSessionInfo,
+  runGpbPlaywright,
+} from './parsers/gpb-playwright.js';
 
 export function buildExternalId({
   source,
@@ -73,10 +78,19 @@ export class SyncEngine {
     return mergeAccountsWithMappings(discovered, this.config.accountMappings || []);
   }
 
-  resetGpb() {
-    clearGpbSession(this.config, this.logger);
+  getSessionInfo() {
+    return getGpbSessionInfo(this.config);
+  }
+
+  async shutdown() {
+    await closeWarmGpbSession(this.config, this.logger, true);
+  }
+
+  async resetGpb() {
+    await clearGpbSession(this.config, this.logger);
     const state = this.loadState();
     state.gpbConnected = false;
+    state.gpbSessionExpired = false;
     delete state.sources.gazprombank;
     this.saveState(state);
   }
@@ -280,6 +294,7 @@ export class SyncEngine {
       };
 
       state.gpbConnected = catalog.length > 0 || mappedRawTx.length > 0;
+      state.gpbSessionExpired = result.diagnosis === 'LOGIN_REQUIRED';
       state.lastSyncAt = summary.finishedAt;
       state.lastSummary = summary;
       state.sources.gazprombank = {
@@ -303,6 +318,9 @@ export class SyncEngine {
       return summary;
     } catch (err) {
       const safeErr = this.logger.redact(err.message);
+      if (/SESSION_EXPIRED|LOGIN_REQUIRED|AUTH_STUCK|WAF_FORBIDDEN|ANTIFRAUD/i.test(err.message)) {
+        state.gpbSessionExpired = true;
+      }
       state.gpbConnected = false;
       state.sources.gazprombank = {
         ...(state.sources.gazprombank || {}),

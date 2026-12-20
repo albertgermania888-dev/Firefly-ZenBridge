@@ -114,6 +114,14 @@ async function main() {
   }
 
   const task = cron.schedule(config.cronSchedule, async () => {
+    const state = syncEngine.loadState();
+    if (state.gpbSessionExpired) {
+      logger.warn(
+        'cron',
+        'Плановая синхронизация пропущена: сессия ГПБ истекла — выполните вход вручную (защита от блокировки банком)'
+      );
+      return;
+    }
     logger.info('cron', 'Плановая синхронизация Газпромбанка');
     try {
       await syncEngine.runSync({ trigger: 'cron' });
@@ -124,17 +132,18 @@ async function main() {
 
   logger.info('boot', `Планировщик активен (${config.cronSchedule}), источник: Газпромбанк`);
 
-  const shutdown = (signal) => {
-    logger.info('boot', `Получен ${signal}, корректная остановка...`);
+  const shutdown = async (signal) => {
+    logger.info('boot', `Получен ${signal}, сохранение сессии и корректная остановка...`);
     task.stop();
     clearInterval(hbTimer);
     otpQueue.cancel('Остановка сервиса');
+    await syncEngine.shutdown().catch(() => {});
     webServer.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 2000);
+    setTimeout(() => process.exit(0), 2500);
   };
 
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
 main().catch((err) => {

@@ -106,7 +106,21 @@ export function renderAddonWebUi() {
     th { background: #f8fafc; font-size: 11px; font-weight: 600; color: var(--muted); }
     tr:last-child td { border-bottom: 0; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-variant-numeric: tabular-nums; }
-    .empty-acc { padding: 20px; text-align: center; font-size: 13px; color: var(--muted); background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; margin-top: 12px; }
+    .empty-acc { padding: 16px; text-align: center; font-size: 13px; color: var(--muted); background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; margin-top: 10px; }
+    .session-bar {
+      margin-top: 12px; padding: 9px 12px; border-radius: 8px; font-size: 12px;
+      background: #f8fafc; border: 1px solid var(--line); color: #334155;
+    }
+    .session-bar.ok { background: var(--accent-soft); border-color: #99f6e4; color: #115e59; }
+    .session-bar.warn { background: var(--warn-bg); border-color: #fcd34d; color: #92400e; }
+    .group-block { margin-top: 16px; }
+    .group-block + .group-block { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); }
+    .group-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+    .group-head h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--ink); }
+    .count-tag {
+      display: inline-block; padding: 1px 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+      background: #f1f5f9; color: #475569; font-variant-numeric: tabular-nums;
+    }
     .logs {
       margin-top: 16px; background: #0f172a; color: #e2e8f0; border-radius: 10px;
       padding: 12px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -191,6 +205,10 @@ export function renderAddonWebUi() {
           <button id="btn-connect" class="primary" type="button">Подключить / Проверить вход</button>
           <button id="btn-dump" type="button">Диагностика API</button>
           <button id="btn-reset" class="danger" type="button">Сбросить сессию</button>
+        </div>
+
+        <div id="session-status" class="session-bar">
+          Проверка сохранённой сессии...
         </div>
 
         <div id="otp-idle" class="otp-idle">
@@ -288,35 +306,66 @@ export function renderAddonWebUi() {
     <section class="card" style="margin-top:20px;">
       <div class="between">
         <div>
-          <h2>2. Все карты и счета в банке → Firefly III</h2>
+          <h2>2. Карты и счета в банке → Firefly III</h2>
           <p class="hint" style="margin-bottom:0;">
-            Отметьте нужные продукты, задайте им названия в Firefly III и тип счёта. Переводы между любыми отмеченными картами и счетами склеиваются автоматически.
+            Действующие карты и счета разделены на два списка. Закрытые и просроченные карты отфильтровываются автоматически; карты с нулевым балансом сохраняются. Переводы между любыми отмеченными продуктами склеиваются в transfer.
           </p>
         </div>
         <div class="row">
-          <button id="btn-add-acc" type="button">Добавить вручную</button>
+          <button id="btn-add-card" type="button">+ Карта</button>
+          <button id="btn-add-saving" type="button">+ Счёт / вклад</button>
           <button id="btn-save-acc" class="primary" type="button">Сохранить счета</button>
         </div>
       </div>
 
-      <div id="acc-empty" class="empty-acc">
-        Список карт и счетов пока пуст. Нажмите «Подключить / Проверить вход», чтобы автоматически загрузить все продукты из Газпромбанка, либо добавьте счёт вручную.
+      <div id="acc-empty-all" class="empty-acc">
+        Список карт и счетов пока пуст. Нажмите «Подключить / Проверить вход», чтобы автоматически загрузить действующие продукты из Газпромбанка, либо добавьте их вручную.
       </div>
 
-      <div id="acc-table-wrap" class="table-wrap" style="display:none;">
-        <table>
-          <thead>
-            <tr>
-              <th style="width:46px;">Вкл</th>
-              <th>Продукт в банке</th>
-              <th>Название в Firefly III</th>
-              <th style="width:170px;">Тип в Firefly III</th>
-              <th style="width:120px;">Баланс</th>
-              <th style="width:52px;"></th>
-            </tr>
-          </thead>
-          <tbody id="acc-tbody"></tbody>
-        </table>
+      <div id="cards-section" class="group-block" style="display:none;">
+        <div class="group-head">
+          <h3>Карты</h3>
+          <span id="cards-count" class="count-tag">0</span>
+        </div>
+        <div id="cards-empty" class="empty-acc" style="display:none;">Действующих карт не найдено.</div>
+        <div id="cards-table-wrap" class="table-wrap" style="display:none;">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:46px;">Вкл</th>
+                <th>Карта в банке</th>
+                <th>Название в Firefly III</th>
+                <th style="width:185px;">Тип в Firefly III</th>
+                <th style="width:130px;">Баланс</th>
+                <th style="width:52px;"></th>
+              </tr>
+            </thead>
+            <tbody id="cards-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="accounts-section" class="group-block" style="display:none;">
+        <div class="group-head">
+          <h3>Счета и вклады</h3>
+          <span id="accounts-count" class="count-tag">0</span>
+        </div>
+        <div id="accounts-empty" class="empty-acc" style="display:none;">Счетов и вкладов не найдено.</div>
+        <div id="accounts-table-wrap" class="table-wrap" style="display:none;">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:46px;">Вкл</th>
+                <th>Счёт / вклад в банке</th>
+                <th>Название в Firefly III</th>
+                <th style="width:185px;">Тип в Firefly III</th>
+                <th style="width:130px;">Баланс</th>
+                <th style="width:52px;"></th>
+              </tr>
+            </thead>
+            <tbody id="accounts-tbody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -461,91 +510,154 @@ export function renderAddonWebUi() {
       return data;
     };
 
+    const isCardProduct = (acc) => {
+      if (acc.kind === 'card' || acc.kind === 'credit') return true;
+      if (acc.kind === 'savings' || acc.kind === 'deposit' || acc.kind === 'current') return false;
+      return acc.accountRole !== 'savingAsset';
+    };
+
+    const getProductKindLabel = (acc) => {
+      if (acc.kind === 'credit' || acc.accountRole === 'ccAsset') return 'Кредитная карта';
+      if (acc.kind === 'savings') return 'Накопительный счёт';
+      if (acc.kind === 'deposit') return 'Вклад';
+      if (acc.kind === 'current') return 'Текущий счёт';
+      if (acc.accountRole === 'savingAsset') return 'Накопительный / Вклад';
+      return 'Дебетовая карта';
+    };
+
+    const buildProductRow = (acc, idx, isCard) => {
+      const tr = document.createElement('tr');
+
+      const tdEn = document.createElement('td');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = acc.enabled !== false;
+      cb.onchange = () => { accountsState[idx].enabled = cb.checked; };
+      tdEn.appendChild(cb);
+
+      const tdBank = document.createElement('td');
+      const nameDiv = document.createElement('div');
+      nameDiv.textContent = acc.bankName || (isCard ? 'Карта ГПБ' : 'Счёт ГПБ');
+      nameDiv.style.fontWeight = '500';
+      const metaDiv = document.createElement('div');
+      metaDiv.className = 'mono';
+      metaDiv.style.color = '#64748b';
+      const parts = [getProductKindLabel(acc)];
+      if (acc.last4) parts.push('•• ' + acc.last4);
+      parts.push(acc.currency || 'RUB');
+      metaDiv.textContent = parts.join(' · ');
+      tdBank.appendChild(nameDiv);
+      tdBank.appendChild(metaDiv);
+
+      const tdFf = document.createElement('td');
+      const inpFf = document.createElement('input');
+      inpFf.type = 'text';
+      inpFf.value = acc.fireflyName || acc.bankName || '';
+      inpFf.style.marginTop = '0';
+      inpFf.oninput = () => { accountsState[idx].fireflyName = inpFf.value; };
+      tdFf.appendChild(inpFf);
+
+      const tdRole = document.createElement('td');
+      const sel = document.createElement('select');
+      sel.style.marginTop = '0';
+      const roleOptions = isCard
+        ? [
+            ['defaultAsset', 'Дебетовая карта'],
+            ['ccAsset', 'Кредитная карта'],
+            ['savingAsset', 'Накопительный / Вклад'],
+          ]
+        : [
+            ['savingAsset', 'Накопительный / Вклад'],
+            ['defaultAsset', 'Обычный счёт'],
+            ['ccAsset', 'Кредитная карта'],
+          ];
+      roleOptions.forEach(([val, lbl]) => {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = lbl;
+        if (acc.accountRole === val) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      sel.onchange = () => { accountsState[idx].accountRole = sel.value; };
+      tdRole.appendChild(sel);
+
+      const tdBal = document.createElement('td');
+      tdBal.className = 'mono';
+      tdBal.textContent = typeof acc.balance === 'number' && Number.isFinite(acc.balance)
+        ? acc.balance.toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ' + (acc.currency || 'RUB')
+        : '—';
+
+      const tdDel = document.createElement('td');
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.textContent = '×';
+      delBtn.title = 'Убрать из списка';
+      delBtn.onclick = () => {
+        accountsState.splice(idx, 1);
+        renderAccounts();
+      };
+      tdDel.appendChild(delBtn);
+
+      tr.appendChild(tdEn);
+      tr.appendChild(tdBank);
+      tr.appendChild(tdFf);
+      tr.appendChild(tdRole);
+      tr.appendChild(tdBal);
+      tr.appendChild(tdDel);
+      return tr;
+    };
+
     const renderAccounts = () => {
-      const empty = document.getElementById('acc-empty');
-      const wrap = document.getElementById('acc-table-wrap');
-      const tbody = document.getElementById('acc-tbody');
+      const emptyAll = document.getElementById('acc-empty-all');
+      const cardsSection = document.getElementById('cards-section');
+      const cardsEmpty = document.getElementById('cards-empty');
+      const cardsWrap = document.getElementById('cards-table-wrap');
+      const cardsTbody = document.getElementById('cards-tbody');
+      const cardsCount = document.getElementById('cards-count');
+
+      const accSection = document.getElementById('accounts-section');
+      const accEmpty = document.getElementById('accounts-empty');
+      const accWrap = document.getElementById('accounts-table-wrap');
+      const accTbody = document.getElementById('accounts-tbody');
+      const accCount = document.getElementById('accounts-count');
+
+      cardsTbody.innerHTML = '';
+      accTbody.innerHTML = '';
+
       if (!accountsState.length) {
-        empty.style.display = 'block';
-        wrap.style.display = 'none';
-        tbody.innerHTML = '';
+        emptyAll.style.display = 'block';
+        cardsSection.style.display = 'none';
+        accSection.style.display = 'none';
+        cardsCount.textContent = '0';
+        accCount.textContent = '0';
         return;
       }
-      empty.style.display = 'none';
-      wrap.style.display = 'block';
-      tbody.innerHTML = '';
 
+      emptyAll.style.display = 'none';
+      cardsSection.style.display = 'block';
+      accSection.style.display = 'block';
+
+      let nCards = 0;
+      let nAccounts = 0;
       accountsState.forEach((acc, idx) => {
-        const tr = document.createElement('tr');
-
-        const tdEn = document.createElement('td');
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = acc.enabled !== false;
-        cb.onchange = () => { accountsState[idx].enabled = cb.checked; };
-        tdEn.appendChild(cb);
-
-        const tdBank = document.createElement('td');
-        const nameDiv = document.createElement('div');
-        nameDiv.textContent = acc.bankName || 'Счёт ГПБ';
-        nameDiv.style.fontWeight = '500';
-        const metaDiv = document.createElement('div');
-        metaDiv.className = 'mono';
-        metaDiv.style.color = '#64748b';
-        metaDiv.textContent = (acc.last4 ? '•• ' + acc.last4 + ' · ' : '') + (acc.currency || 'RUB');
-        tdBank.appendChild(nameDiv);
-        tdBank.appendChild(metaDiv);
-
-        const tdFf = document.createElement('td');
-        const inpFf = document.createElement('input');
-        inpFf.type = 'text';
-        inpFf.value = acc.fireflyName || acc.bankName || '';
-        inpFf.style.marginTop = '0';
-        inpFf.oninput = () => { accountsState[idx].fireflyName = inpFf.value; };
-        tdFf.appendChild(inpFf);
-
-        const tdRole = document.createElement('td');
-        const sel = document.createElement('select');
-        sel.style.marginTop = '0';
-        [
-          ['defaultAsset', 'Обычный счёт'],
-          ['savingAsset', 'Накопительный / Вклад'],
-          ['ccAsset', 'Кредитная карта'],
-        ].forEach(([val, lbl]) => {
-          const opt = document.createElement('option');
-          opt.value = val;
-          opt.textContent = lbl;
-          if (acc.accountRole === val) opt.selected = true;
-          sel.appendChild(opt);
-        });
-        sel.onchange = () => { accountsState[idx].accountRole = sel.value; };
-        tdRole.appendChild(sel);
-
-        const tdBal = document.createElement('td');
-        tdBal.className = 'mono';
-        tdBal.textContent = typeof acc.balance === 'number'
-          ? acc.balance.toLocaleString('ru-RU', { minimumFractionDigits: 2 }) + ' ' + (acc.currency || 'RUB')
-          : '—';
-
-        const tdDel = document.createElement('td');
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.textContent = '×';
-        delBtn.title = 'Убрать из списка';
-        delBtn.onclick = () => {
-          accountsState.splice(idx, 1);
-          renderAccounts();
-        };
-        tdDel.appendChild(delBtn);
-
-        tr.appendChild(tdEn);
-        tr.appendChild(tdBank);
-        tr.appendChild(tdFf);
-        tr.appendChild(tdRole);
-        tr.appendChild(tdBal);
-        tr.appendChild(tdDel);
-        tbody.appendChild(tr);
+        const isCard = isCardProduct(acc);
+        const row = buildProductRow(acc, idx, isCard);
+        if (isCard) {
+          cardsTbody.appendChild(row);
+          nCards += 1;
+        } else {
+          accTbody.appendChild(row);
+          nAccounts += 1;
+        }
       });
+
+      cardsCount.textContent = String(nCards);
+      cardsEmpty.style.display = nCards ? 'none' : 'block';
+      cardsWrap.style.display = nCards ? 'block' : 'none';
+
+      accCount.textContent = String(nAccounts);
+      accEmpty.style.display = nAccounts ? 'none' : 'block';
+      accWrap.style.display = nAccounts ? 'block' : 'none';
     };
 
     const loadAccounts = async () => {
@@ -554,17 +666,51 @@ export function renderAddonWebUi() {
       renderAccounts();
     };
 
+    const formatShortTime = (iso) => {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '—';
+      return d.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    };
+
+    const updateSessionBar = (s) => {
+      const bar = document.getElementById('session-status');
+      if (!bar) return;
+      const info = s.sessionInfo || {};
+      if (s.gpbSessionExpired) {
+        bar.className = 'session-bar warn';
+        bar.textContent = 'Сессия завершена банком. Автоматический запуск по расписанию приостановлен для защиты от блокировки — выполните вход один раз.';
+        return;
+      }
+      if (info.warmBrowserAlive || info.hasSavedSession) {
+        bar.className = 'session-bar ok';
+        const parts = [];
+        if (info.hasSavedSession) {
+          parts.push('Сессия сохранена в gpb-session.enc (' + formatShortTime(info.savedAt) + ')');
+          parts.push('cookies: ' + (info.cookiesCount || 0) + ', local: ' + (info.localStorageKeys || 0) + ', session: ' + (info.sessionStorageKeys || 0));
+        }
+        parts.push('браузер в памяти: ' + (info.warmBrowserAlive ? 'активен' : 'выгружен'));
+        bar.textContent = parts.join(' · ');
+        return;
+      }
+      bar.className = 'session-bar';
+      bar.textContent = 'Сохранённой сессии пока нет. После первого входа cookies, localStorage и sessionStorage сохраняются в зашифрованный gpb-session.enc и переживают обновление аддона.';
+    };
+
     const loadStatus = async () => {
       try {
         const s = await req('/api/status');
         document.getElementById('st-gpb').textContent = s.running
           ? 'Выполняется...'
+          : s.gpbSessionExpired
+          ? 'Нужен вход'
           : (s.gpbConnected ? 'Подключён' : 'Не подключён');
         document.getElementById('st-acc').textContent =
           (s.enabledAccountsCount || 0) + ' / ' + (s.accountsCount || 0);
         document.getElementById('st-ops').textContent =
           (s.stats?.created || 0) + ' / ' + (s.stats?.transfers || 0);
         document.getElementById('st-blocked').textContent = String(s.stats?.blockedThirdParty || 0);
+        updateSessionBar(s);
 
         const otpBox = document.getElementById('otp-box');
         const otpIdle = document.getElementById('otp-idle');
@@ -614,7 +760,13 @@ export function renderAddonWebUi() {
           img.style.display = 'none';
           empty.style.display = 'block';
         }
+
+        const justFinished = lastRunningState && !s.running;
         lastRunningState = Boolean(s.running);
+        if (justFinished) {
+          loadAccounts().catch(() => {});
+          loadDebugSummary();
+        }
       } catch (e) {
         showMsg('Ошибка обновления статуса: ' + e.message, true);
       }
@@ -689,8 +841,8 @@ export function renderAddonWebUi() {
           return;
         }
 
-        const isErr = ['WAF_FORBIDDEN', 'TLS_ERROR', 'NAVIGATION_ERROR', 'ANTIFRAUD_CAPTCHA'].includes(s.diagnosis);
-        const isWarn = s.diagnosis === 'NO_DATA_EXTRACTED';
+        const isErr = ['WAF_FORBIDDEN', 'TLS_ERROR', 'NAVIGATION_ERROR', 'ANTIFRAUD_CAPTCHA', 'ANTIFRAUD'].includes(s.diagnosis);
+        const isWarn = ['NO_DATA_EXTRACTED', 'LOGIN_REQUIRED', 'SESSION_EXPIRED', 'AUTH_STUCK'].includes(s.diagnosis);
         box.className = 'diag-box' + (isErr ? ' err' : (isWarn ? ' warn' : ''));
         document.getElementById('diag-status').textContent = s.diagnosis || 'UNKNOWN';
         document.getElementById('diag-http').textContent = s.mainNavStatus != null ? String(s.mainNavStatus) : '—';
@@ -739,17 +891,33 @@ export function renderAddonWebUi() {
       loadLogs();
     };
 
-    document.getElementById('btn-add-acc').onclick = () => {
-      const n = accountsState.length + 1;
+    document.getElementById('btn-add-card').onclick = () => {
+      const n = accountsState.filter((a) => isCardProduct(a)).length + 1;
       accountsState.push({
-        bankAccountId: 'gpb-manual-' + Date.now(),
-        bankName: 'Новый счёт ГПБ ' + n,
-        fireflyName: 'Новый счёт ГПБ ' + n,
+        bankAccountId: 'gpb-manual-card-' + Date.now(),
+        bankName: 'Карта ГПБ ' + n,
+        fireflyName: 'Карта ГПБ ' + n,
         last4: '',
         kind: 'card',
         currency: 'RUB',
         balance: null,
         accountRole: 'defaultAsset',
+        enabled: true,
+      });
+      renderAccounts();
+    };
+
+    document.getElementById('btn-add-saving').onclick = () => {
+      const n = accountsState.filter((a) => !isCardProduct(a)).length + 1;
+      accountsState.push({
+        bankAccountId: 'gpb-manual-acc-' + Date.now(),
+        bankName: 'Накопительный счёт ГПБ ' + n,
+        fireflyName: 'Накопительный счёт ГПБ ' + n,
+        last4: '',
+        kind: 'savings',
+        currency: 'RUB',
+        balance: null,
+        accountRole: 'savingAsset',
         enabled: true,
       });
       renderAccounts();
@@ -792,8 +960,9 @@ export function renderAddonWebUi() {
     document.getElementById('btn-reset').onclick = async () => {
       try {
         await req('/api/gpb/reset-session', 'POST');
-        showMsg('Профиль сессии и скриншоты Газпромбанка удалены.');
+        showMsg('Сессия, зашифрованный снимок gpb-session.enc, профиль браузера и скриншоты удалены.');
         loadStatus();
+        loadDebugSummary();
         loadLogs();
       } catch (e) { showMsg(e.message, true); }
     };

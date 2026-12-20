@@ -135,6 +135,8 @@ export function startAddonWebServer({
         running: syncEngine.running,
         mode: syncEngine.lastRunMode,
         gpbConnected: Boolean(state.gpbConnected),
+        gpbSessionExpired: Boolean(state.gpbSessionExpired),
+        sessionInfo: typeof syncEngine.getSessionInfo === 'function' ? syncEngine.getSessionInfo() : null,
         lastSyncAt: state.lastSyncAt,
         lastSummary: state.lastSummary || null,
         stats: state.stats || { created: 0, skipped: 0, transfers: 0, blockedThirdParty: 0 },
@@ -232,7 +234,40 @@ export function startAddonWebServer({
     }
 
     if (req.method === 'GET' && pathname === '/api/debug/report') {
-      sendAttachment(res, reportPath, 'gpb-debug-report.json', 'application/json; charset=utf-8');
+      const lastOkPath = path.join(config.debugDir, 'report_last_ok.json');
+      if (!fs.existsSync(reportPath) && !fs.existsSync(lastOkPath)) {
+        sendJson(res, 404, { error: 'Файл gpb-debug-report.json ещё не создан' });
+        return;
+      }
+      try {
+        const latest = fs.existsSync(reportPath)
+          ? JSON.parse(fs.readFileSync(reportPath, 'utf8'))
+          : {};
+        if (
+          fs.existsSync(lastOkPath) &&
+          (!latest.schemaSamples || Object.keys(latest.schemaSamples).length === 0)
+        ) {
+          const lastOk = JSON.parse(fs.readFileSync(lastOkPath, 'utf8'));
+          latest.lastSuccessfulSession = {
+            generatedAt: lastOk.generatedAt,
+            mode: lastOk.mode,
+            diagnosis: lastOk.diagnosis,
+            stats: lastOk.stats,
+            extractStats: lastOk.extractStats,
+            dateWindow: lastOk.dateWindow,
+            endpoints: lastOk.endpoints,
+            schemaSamples: lastOk.schemaSamples,
+          };
+        }
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="gpb-debug-report.json"',
+        });
+        res.end(JSON.stringify(latest, null, 2));
+      } catch {
+        sendAttachment(res, reportPath, 'gpb-debug-report.json', 'application/json; charset=utf-8');
+      }
       return;
     }
 
@@ -388,7 +423,7 @@ export function startAddonWebServer({
         sendJson(res, 409, { error: 'Нельзя сбросить сессию во время активной операции' });
         return;
       }
-      syncEngine.resetGpb();
+      await syncEngine.resetGpb();
       sendJson(res, 200, { ok: true });
       return;
     }
