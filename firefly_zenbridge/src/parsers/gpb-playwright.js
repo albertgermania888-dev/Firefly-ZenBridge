@@ -712,10 +712,17 @@ export async function runGpbPlaywright({
     skippedInactiveOther: 0,
     perProductHistory: {
       apiTemplateCaptured: false,
+      apiTemplatePageSize: null,
+      apiTemplateExtIdsCount: 0,
+      apiExtIdsMatchedTemplate: 0,
+      apiHeadersSentKeys: [],
       apiAttempted: 0,
       apiSucceeded: 0,
       apiFailed: 0,
       apiLastStatus: null,
+      apiFirstStatusField: null,
+      apiFirstErrorCode: null,
+      apiFirstErrorMessage: null,
       apiReturnedOps: 0,
       dropdownFound: false,
       attempted: 0,
@@ -1125,11 +1132,14 @@ export async function runGpbPlaywright({
         const pathHint = parsedUrl.pathname.slice(0, 140);
         const endpointKind = classifyGpbEndpoint(pathHint);
         if (endpointKind !== 'ignore') {
+          const respHasError =
+            Boolean(json.error) || String(json.status || '').toLowerCase() === 'error';
           capturedEndpoints.push({
             path: pathHint,
             kind: endpointKind,
             status: response.status(),
             topKeys: Object.keys(json).slice(0, 12),
+            ...(respHasError ? { hasError: true } : {}),
           });
           // Сохраняем только обезличенную схему (ключи и типы, без значений!)
           if (
@@ -1159,8 +1169,12 @@ export async function runGpbPlaywright({
               schemaSamples[reqKey] = extractSchemaSample(postJson, 4);
             }
             // Сохраняем шаблон POST /operation/list/main строго в памяти для прямых запросов по каждому продукту
+            // (только если ответ банка не содержит логической ошибки)
+            const respIsOk =
+              !json.error && String(json.status || '').toLowerCase() !== 'error';
             if (
               !opsReqTemplate &&
+              respIsOk &&
               postJson &&
               pathHint.toLowerCase().includes('/operation/list/main') &&
               reqObj.method().toUpperCase() === 'POST' &&
@@ -2710,9 +2724,31 @@ export async function collectPerProductHistoryViaApi({
 
   if (ordered.length === 0) return;
 
+  // Сохраняем нативный pageSize шаблона (у ГПБ v3 часто лимит 20; >20 вызывает HTTP 200 { error })
+  const rawTemplatePageSize = Number(template.body?.data?.pagination?.pageSize);
+  const origPageSize =
+    Number.isFinite(rawTemplatePageSize) && rawTemplatePageSize > 0
+      ? Math.min(20, Math.max(1, Math.floor(rawTemplatePageSize)))
+      : 20;
+  stats.apiTemplatePageSize =
+    Number.isFinite(rawTemplatePageSize) && rawTemplatePageSize > 0
+      ? Math.floor(rawTemplatePageSize)
+      : null;
+
+  const templateExtIds = Array.isArray(template.body?.data?.filter?.extIds)
+    ? template.body.data.filter.extIds.map((x) => String(x))
+    : [];
+  const templateExtIdsSet = new Set(templateExtIds);
+  stats.apiTemplateExtIdsCount = templateExtIdsSet.size;
+  stats.apiHeadersSentKeys = Object.keys(template.headers || {}).slice(0, 20);
+  // Только количество совпадений в памяти — сами extId никогда не логируются и не сохраняются
+  stats.apiExtIdsMatchedTemplate = ordered.filter((a) =>
+    templateExtIdsSet.has(String(extIdMap.get(a.bankAccountId)))
+  ).length;
+
   logger?.info(
     'gpb',
-    `Точная привязка операций через API v3: запрос истории по ${ordered.length} картам/счетам`
+    `Точная привязка операций через API v3: запрос истории по ${ordered.length} картам/счетам (pageSize=${origPageSize}, совпадений в шаблоне=${stats.apiExtIdsMatchedTemplate}/${templateExtIdsSet.size})`
   );
 
   for (const acc of ordered) {
@@ -2728,9 +2764,14 @@ export async function collectPerProductHistoryViaApi({
           ? bodyClone.data.filter
           : {};
       bodyClone.data.filter.extIds = [rawExtId];
+      const existingPagination =
+        bodyClone.data.pagination && typeof bodyClone.data.pagination === 'object'
+          ? bodyClone.data.pagination
+          : {};
       bodyClone.data.pagination = {
+        ...existingPagination,
         pageNumber,
-        pageSize: 50,
+        pageSize: origPageSize,
       };
 
       const res = await page
@@ -2761,12 +2802,48 @@ export async function collectPerProductHistoryViaApi({
 
       stats.apiLastStatus = res?.status ?? 0;
 
-      if (!res?.ok || !res.json || typeof res.json !== 'object') {
+      const jsonObj = res?.json && typeof res.json === 'object' ? res.json : null;
+      const hasLogicalError =
+        Boolean(jsonObj?.error) || String(jsonObj?.status || '').toLowerCase() === 'error';
+
+      if (!res?.ok || !jsonObj || hasLogicalError) {
         stats.apiFailed = (stats.apiFailed || 0) + 1;
+        if (!stats.apiFirstStatusField && jsonObj?.status != null) {
+          stats.apiFirstStatusField = String(jsonObj.status).slice(0, 40);
+        }
+        const errPayload = jsonObj?.error;
+        if (!stats.apiFirstErrorCode && errPayload && typeof errPayload === 'object') {
+          const codeVal = errPayload.code ?? errPayload.errorCode ?? errPayload.status;
+          if (codeVal != null) {
+            stats.apiFirstErrorCode = String(codeVal).slice(0, 64);
+          }
+        }
+        if (!stats.apiFirstErrorMessage) {
+          const rawMsg =
+            typeof errPayload === 'string'
+              ? errPayload
+              : errPayload?.message ||
+                errPayload?.description ||
+                errPayload?.actualMessage ||
+                errPayload?.title ||
+                res?.error ||
+                '';
+          if (rawMsg) {
+            const safeMsg = logger?.redact ? logger.redact(String(rawMsg)) : String(rawMsg);
+            stats.apiFirstErrorMessage = safeMsg.slice(0, 160);
+          }
+        }
         if (res?.status === 401 || res?.status === 403) {
           logger?.warn(
             'gpb',
             `Прямой запрос истории API остановлен (HTTP ${res.status}) — переход к безопасному завершению`
+          );
+          return;
+        }
+        if (stats.apiSucceeded === 0 && stats.apiFailed >= 3) {
+          logger?.warn(
+            'gpb',
+            `API v3 вернул ошибку (${stats.apiFirstErrorCode || stats.apiFirstStatusField || `HTTP ${stats.apiLastStatus}`}) на ${stats.apiFailed} запросах подряд — остановка прямых повторов и переход к DOM-фильтру`
           );
           return;
         }
@@ -2776,18 +2853,18 @@ export async function collectPerProductHistoryViaApi({
       stats.apiSucceeded = (stats.apiSucceeded || 0) + 1;
       const beforeAttributed = rawOperations.filter((o) => o.accountAttributed).length;
       const beforeLen = rawOperations.length;
-      extractOperationsFromPayload(res.json, rawOperations, accountsMap, config, acc);
+      extractOperationsFromPayload(jsonObj, rawOperations, accountsMap, config, acc);
       const afterAttributed = rawOperations.filter((o) => o.accountAttributed).length;
       const afterLen = rawOperations.length;
       const deltaOps = Math.max(afterLen - beforeLen, afterAttributed - beforeAttributed);
       stats.apiReturnedOps = (stats.apiReturnedOps || 0) + deltaOps;
 
-      const pagination = res.json?.data?.pagination;
+      const pagination = jsonObj?.data?.pagination;
       const opsArr =
-        res.json?.data?.operations || res.json?.data?.list || res.json?.data?.items || null;
+        jsonObj?.data?.operations || jsonObj?.data?.list || jsonObj?.data?.items || null;
       const hasMore =
         pagination?.isLastPage === false ||
-        (Array.isArray(opsArr) && opsArr.length >= 50 && pagination?.isLastPage !== true);
+        (Array.isArray(opsArr) && opsArr.length >= origPageSize && pagination?.isLastPage !== true);
       if (!hasMore) {
         break;
       }

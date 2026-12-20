@@ -307,9 +307,15 @@ export class SyncEngine {
           }
         }
 
+        const missingAccountNames = new Set();
+        let skippedMissingAccount = 0;
+
         // Создаём или находим все включённые пользователем карты и счета в Firefly III
         for (const acc of activeAccounts) {
-          if (!this.config.autoCreateDiscoveredAccounts && !accountIdMap.has(acc.fireflyName.toLowerCase())) {
+          const normalizedName = String(acc.fireflyName || '').trim().toLowerCase();
+          if (!normalizedName) continue;
+          if (!this.config.autoCreateDiscoveredAccounts && !accountIdMap.has(normalizedName)) {
+            missingAccountNames.add(acc.fireflyName);
             continue;
           }
           try {
@@ -327,8 +333,9 @@ export class SyncEngine {
               currencyCode: acc.currency || this.config.accountCurrency,
               notes: noteText,
             });
-            accountIdMap.set(acc.fireflyName.trim().toLowerCase(), ensured.id);
+            accountIdMap.set(normalizedName, ensured.id);
           } catch (err) {
+            missingAccountNames.add(acc.fireflyName);
             this.logger.warn('sync', `Не удалось проверить счёт "${acc.fireflyName}": ${err.message}`);
           }
         }
@@ -337,8 +344,17 @@ export class SyncEngine {
           try {
             const srcId = accountIdMap.get(String(op.sourceAccount || '').trim().toLowerCase());
             const dstId = accountIdMap.get(String(op.destinationAccount || '').trim().toLowerCase());
+            const srcMissing = op.type !== 'deposit' && !srcId;
+            const dstMissing = op.type !== 'withdrawal' && !dstId;
 
-            // Для перевода обязательно передаём оба ID/имени своих счетов,
+            if (srcMissing || dstMissing) {
+              skippedMissingAccount += 1;
+              if (srcMissing && op.sourceAccount) missingAccountNames.add(op.sourceAccount);
+              if (dstMissing && op.destinationAccount) missingAccountNames.add(op.destinationAccount);
+              continue;
+            }
+
+            // Для перевода обязательно передаём оба ID своих счетов,
             // чтобы Firefly III записал именно transfer, а не двойной расход/доход
             const pushResult = await this.firefly.createTransaction({
               type: op.type,
@@ -368,6 +384,16 @@ export class SyncEngine {
             this.logger.error('sync', `Ошибка записи операции ${op.externalId}: ${err.message}`);
           }
         }
+
+        if (skippedMissingAccount > 0) {
+          const namesList = [...missingAccountNames].slice(0, 6).join(', ');
+          this.logger.warn(
+            'sync',
+            `Пропущено операций=${skippedMissingAccount}: в Firefly III не найдены счета (${namesList}). Включите «Автоматически создавать выбранные счета в Firefly III» в блоке настроек (и нажмите «Сохранить настройки») или создайте счета с такими же названиями в Firefly III вручную.`
+          );
+        }
+
+        normalized._skippedMissingAccount = skippedMissingAccount;
       }
 
       const summary = {
@@ -381,6 +407,7 @@ export class SyncEngine {
         normalizedCount: normalized.operations.length,
         created,
         skippedDuplicates,
+        skippedMissingAccount: normalized._skippedMissingAccount || 0,
         transfers,
         singleLegTransfers: normalized.singleLegTransfersCount || 0,
         pushErrors,
