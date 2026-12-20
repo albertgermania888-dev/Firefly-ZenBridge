@@ -1,0 +1,6 @@
+{
+  "name": "Firefly ZenBridge AI",
+  "description": "Autonomous Home Assistant Add-on and Docker bridge syncing Russian banks and marketplaces to Firefly III with ZenPlugins, Playwright, Russian CA certs, Telegram OTP bot, and Gemini AI normalization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

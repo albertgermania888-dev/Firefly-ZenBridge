@@ -1,0 +1,572 @@
+/**
+ * Автономная офлайн веб-страница аддона (Home Assistant Ingress / порт 8099).
+ * Предлагает для добавления в Firefly III ВСЕ обнаруженные карты и счета банка
+ * с выбором, переименованием и ролью каждого продукта.
+ */
+export function renderAddonWebUi() {
+  return `<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Firefly ZenBridge — Подключение Газпромбанка</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --accent: #0f766e;
+      --accent-hover: #0d5e58;
+      --accent-soft: #f0fdfa;
+      --warn: #b45309;
+      --warn-bg: #fffbeb;
+      --err: #b91c1c;
+      --err-bg: #fef2f2;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 16px; padding-bottom: 18px; border-bottom: 1px solid var(--line);
+    }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }
+    .sub { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
+    .grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 20px; margin-top: 20px; }
+    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px;
+    }
+    .card h2 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
+    .hint { margin: 0 0 14px; font-size: 12px; color: var(--muted); }
+    .stats {
+      display: grid; grid-template-columns: repeat(4, 1fr);
+      background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+      margin-top: 20px; overflow: hidden;
+    }
+    @media (max-width: 720px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+    .stat { padding: 14px 16px; border-right: 1px solid var(--line); }
+    .stat:last-child { border-right: 0; }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-val { margin-top: 4px; font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .between { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+    button {
+      border: 1px solid var(--line); background: #fff; color: var(--ink);
+      border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 500;
+      cursor: pointer; white-space: nowrap;
+    }
+    button:hover { background: #f8fafc; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .primary:hover { background: var(--accent-hover); }
+    .danger { color: var(--err); border-color: #fecaca; }
+    label { display: block; font-size: 12px; font-weight: 500; color: #334155; margin-bottom: 12px; }
+    input[type="text"], input[type="url"], input[type="password"], input[type="number"], select {
+      display: block; width: 100%; margin-top: 4px; padding: 7px 10px;
+      border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: #fff;
+    }
+    .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 560px) { .two { grid-template-columns: 1fr; } }
+    .otp-box {
+      display: none; margin-top: 14px; padding: 14px; border-radius: 10px;
+      background: var(--warn-bg); border: 1px solid #fde68a;
+    }
+    .otp-box.active { display: block; }
+    .otp-title { font-size: 13px; font-weight: 600; color: var(--warn); margin-bottom: 6px; }
+    .shot-wrap {
+      margin-top: 14px; border: 1px solid var(--line); border-radius: 8px;
+      background: #0f172a; min-height: 170px; display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+    }
+    .shot-wrap img { width: 100%; display: block; }
+    .shot-empty { color: #94a3b8; font-size: 12px; padding: 24px; text-align: center; }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; margin-top: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+    th { background: #f8fafc; font-size: 11px; font-weight: 600; color: var(--muted); }
+    tr:last-child td { border-bottom: 0; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .empty-acc { padding: 20px; text-align: center; font-size: 13px; color: var(--muted); background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; margin-top: 12px; }
+    .logs {
+      margin-top: 16px; background: #0f172a; color: #e2e8f0; border-radius: 10px;
+      padding: 12px 14px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; line-height: 1.6; max-height: 220px; overflow: auto;
+    }
+    .msg {
+      display: none; margin-top: 14px; padding: 10px 14px; border-radius: 8px; font-size: 13px;
+      border: 1px solid #a7f3d0; background: var(--accent-soft); color: var(--accent);
+    }
+    .msg.err { border-color: #fecaca; background: var(--err-bg); color: var(--err); }
+    .msg.show { display: block; }
+    .check { display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 8px 0 12px; }
+    .check input { width: auto; margin: 0; accent-color: var(--accent); }
+    .security-list { margin: 0; padding-left: 18px; font-size: 12px; color: #334155; }
+    .security-list li { margin-bottom: 6px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Firefly ZenBridge</h1>
+        <p class="sub">Автономный локальный мост · Все карты и счета Газпромбанка → Firefly III</p>
+      </div>
+      <div class="row">
+        <button id="btn-sync" class="primary" type="button">Синхронизировать ГПБ</button>
+        <button id="btn-refresh" type="button">Обновить</button>
+      </div>
+    </header>
+
+    <div id="notice" class="msg"></div>
+
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-label">Газпромбанк</div>
+        <div class="stat-val" id="st-gpb">Не подключён</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Счета (выбрано / всего)</div>
+        <div class="stat-val" id="st-acc">0 / 0</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Создано / переводов</div>
+        <div class="stat-val" id="st-ops">0 / 0</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Заблокировано 3-х лиц</div>
+        <div class="stat-val" id="st-blocked">0</div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <section class="card">
+        <h2>1. Подключение Газпромбанка</h2>
+        <p class="hint">
+          При входе автоматически собираются ВСЕ карты, текущие и накопительные счета, вклады и
+          кредитные карты. Внешние трекеры вне gpb.ru / gazprombank.ru блокируются.
+        </p>
+
+        <div class="row">
+          <button id="btn-connect" class="primary" type="button">Подключить / Проверить вход</button>
+          <button id="btn-dump" type="button">Диагностика API</button>
+          <button id="btn-reset" class="danger" type="button">Сбросить сессию</button>
+        </div>
+
+        <div id="otp-box" class="otp-box">
+          <div class="otp-title" id="otp-prompt">Требуется подтверждение</div>
+          <p class="hint" style="margin-bottom:8px;">
+            Введённое значение передаётся напрямую в браузер в оперативной памяти и не попадает в логи или на диск.
+          </p>
+          <div class="row">
+            <input id="otp-input" type="password" autocomplete="one-time-code" placeholder="Телефон или SMS-код" style="flex:1;margin:0;" />
+            <button id="btn-otp-send" class="primary" type="button">Отправить</button>
+            <button id="btn-otp-cancel" type="button">Отмена</button>
+          </div>
+        </div>
+
+        <div class="shot-wrap">
+          <img id="shot-img" alt="Экран Chromium Газпромбанка" style="display:none;" />
+          <div id="shot-empty" class="shot-empty">Скриншот появится после запуска подключения или диагностики</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>3. Настройки аддона и Firefly III</h2>
+        <p class="hint">
+          Токен Firefly III шифруется локально (AES-256-GCM) в /data/vault.enc и никогда не возвращается в браузер.
+        </p>
+
+        <form id="cfg-form">
+          <label>
+            URL Firefly III (внутри локальной сети)
+            <input id="cfg-ff-url" type="url" placeholder="http://homeassistant.local:8080" />
+          </label>
+          <label>
+            Firefly III Personal Access Token (оставьте пустым, чтобы сохранить текущий)
+            <input id="cfg-ff-token" type="password" autocomplete="new-password" placeholder="Сохраняется в зашифрованном vault.enc" />
+          </label>
+          <div class="two">
+            <label>
+              Расписание cron
+              <input id="cfg-cron" type="text" />
+            </label>
+            <label>
+              Глубина (дней)
+              <input id="cfg-days" type="number" min="1" max="365" />
+            </label>
+          </div>
+          <div class="two">
+            <label>
+              Таймаут ввода OTP (сек)
+              <input id="cfg-otp-timeout" type="number" min="30" max="900" />
+            </label>
+            <label>
+              Уровень логов
+              <select id="cfg-log">
+                <option value="info">info</option>
+                <option value="debug">debug</option>
+                <option value="warn">warn</option>
+                <option value="error">error</option>
+              </select>
+            </label>
+          </div>
+          <div class="check">
+            <input id="cfg-auto-acc" type="checkbox" />
+            <span>Автоматически создавать выбранные счета в Firefly III</span>
+          </div>
+          <div class="check">
+            <input id="cfg-zen" type="checkbox" />
+            <span>Пробовать ZenPlugins перед Playwright</span>
+          </div>
+          <button class="primary" type="submit">Сохранить настройки</button>
+        </form>
+      </section>
+    </div>
+
+    <section class="card" style="margin-top:20px;">
+      <div class="between">
+        <div>
+          <h2>2. Все карты и счета в банке → Firefly III</h2>
+          <p class="hint" style="margin-bottom:0;">
+            Отметьте нужные продукты, задайте им названия в Firefly III и тип счёта. Переводы между любыми отмеченными картами и счетами склеиваются автоматически.
+          </p>
+        </div>
+        <div class="row">
+          <button id="btn-add-acc" type="button">Добавить вручную</button>
+          <button id="btn-save-acc" class="primary" type="button">Сохранить счета</button>
+        </div>
+      </div>
+
+      <div id="acc-empty" class="empty-acc">
+        Список карт и счетов пока пуст. Нажмите «Подключить / Проверить вход», чтобы автоматически загрузить все продукты из Газпромбанка, либо добавьте счёт вручную.
+      </div>
+
+      <div id="acc-table-wrap" class="table-wrap" style="display:none;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:46px;">Вкл</th>
+              <th>Продукт в банке</th>
+              <th>Название в Firefly III</th>
+              <th style="width:170px;">Тип в Firefly III</th>
+              <th style="width:120px;">Баланс</th>
+              <th style="width:52px;"></th>
+            </tr>
+          </thead>
+          <tbody id="acc-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" style="margin-top:20px;">
+      <h2>Периметр безопасности и логи</h2>
+      <ul class="security-list">
+        <li>Без Gemini API, Telegram и внешних облаков — данные ходят только между сервером, Газпромбанком и Firefly III.</li>
+        <li>В Chromium блокируются все запросы вне *.gpb.ru и *.gazprombank.ru.</li>
+        <li>Полные номера карт не сохраняются (только последние 4 цифры для сопоставления переводов).</li>
+      </ul>
+      <div class="logs" id="logs">Загрузка логов...</div>
+    </section>
+  </div>
+
+  <script>
+    const HDR = { 'Content-Type': 'application/json', 'X-ZenBridge-Request': '1' };
+    const base = window.location.pathname.replace(/\\/+$/, '');
+    const apiUrl = (p) => base + p;
+    let accountsState = [];
+
+    const showMsg = (text, isErr) => {
+      const el = document.getElementById('notice');
+      el.textContent = text;
+      el.className = 'msg show' + (isErr ? ' err' : '');
+    };
+
+    const req = async (path, method = 'GET', body) => {
+      const res = await fetch(apiUrl(path), {
+        method,
+        headers: method === 'GET' ? { 'X-ZenBridge-Request': '1' } : HDR,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
+    };
+
+    const renderAccounts = () => {
+      const empty = document.getElementById('acc-empty');
+      const wrap = document.getElementById('acc-table-wrap');
+      const tbody = document.getElementById('acc-tbody');
+      if (!accountsState.length) {
+        empty.style.display = 'block';
+        wrap.style.display = 'none';
+        tbody.innerHTML = '';
+        return;
+      }
+      empty.style.display = 'none';
+      wrap.style.display = 'block';
+      tbody.innerHTML = '';
+
+      accountsState.forEach((acc, idx) => {
+        const tr = document.createElement('tr');
+
+        const tdEn = document.createElement('td');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = acc.enabled !== false;
+        cb.onchange = () => { accountsState[idx].enabled = cb.checked; };
+        tdEn.appendChild(cb);
+
+        const tdBank = document.createElement('td');
+        const nameDiv = document.createElement('div');
+        nameDiv.textContent = acc.bankName || 'Счёт ГПБ';
+        nameDiv.style.fontWeight = '500';
+        const metaDiv = document.createElement('div');
+        metaDiv.className = 'mono';
+        metaDiv.style.color = '#64748b';
+        metaDiv.textContent = (acc.last4 ? '•• ' + acc.last4 + ' · ' : '') + (acc.currency || 'RUB');
+        tdBank.appendChild(nameDiv);
+        tdBank.appendChild(metaDiv);
+
+        const tdFf = document.createElement('td');
+        const inpFf = document.createElement('input');
+        inpFf.type = 'text';
+        inpFf.value = acc.fireflyName || acc.bankName || '';
+        inpFf.style.marginTop = '0';
+        inpFf.oninput = () => { accountsState[idx].fireflyName = inpFf.value; };
+        tdFf.appendChild(inpFf);
+
+        const tdRole = document.createElement('td');
+        const sel = document.createElement('select');
+        sel.style.marginTop = '0';
+        [
+          ['defaultAsset', 'Обычный счёт'],
+          ['savingAsset', 'Накопительный / Вклад'],
+          ['ccAsset', 'Кредитная карта'],
+        ].forEach(([val, lbl]) => {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = lbl;
+          if (acc.accountRole === val) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        sel.onchange = () => { accountsState[idx].accountRole = sel.value; };
+        tdRole.appendChild(sel);
+
+        const tdBal = document.createElement('td');
+        tdBal.className = 'mono';
+        tdBal.textContent = typeof acc.balance === 'number'
+          ? acc.balance.toLocaleString('ru-RU', { minimumFractionDigits: 2 }) + ' ' + (acc.currency || 'RUB')
+          : '—';
+
+        const tdDel = document.createElement('td');
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.textContent = '×';
+        delBtn.title = 'Убрать из списка';
+        delBtn.onclick = () => {
+          accountsState.splice(idx, 1);
+          renderAccounts();
+        };
+        tdDel.appendChild(delBtn);
+
+        tr.appendChild(tdEn);
+        tr.appendChild(tdBank);
+        tr.appendChild(tdFf);
+        tr.appendChild(tdRole);
+        tr.appendChild(tdBal);
+        tr.appendChild(tdDel);
+        tbody.appendChild(tr);
+      });
+    };
+
+    const loadAccounts = async () => {
+      const data = await req('/api/accounts');
+      accountsState = Array.isArray(data.accounts) ? data.accounts : [];
+      renderAccounts();
+    };
+
+    const loadStatus = async () => {
+      try {
+        const s = await req('/api/status');
+        document.getElementById('st-gpb').textContent = s.running
+          ? 'Выполняется...'
+          : (s.gpbConnected ? 'Подключён' : 'Не подключён');
+        document.getElementById('st-acc').textContent =
+          (s.enabledAccountsCount || 0) + ' / ' + (s.accountsCount || 0);
+        document.getElementById('st-ops').textContent =
+          (s.stats?.created || 0) + ' / ' + (s.stats?.transfers || 0);
+        document.getElementById('st-blocked').textContent = String(s.stats?.blockedThirdParty || 0);
+
+        const otpBox = document.getElementById('otp-box');
+        if (s.pendingInput) {
+          otpBox.classList.add('active');
+          document.getElementById('otp-prompt').textContent = s.pendingInput.prompt;
+        } else {
+          otpBox.classList.remove('active');
+        }
+
+        const img = document.getElementById('shot-img');
+        const empty = document.getElementById('shot-empty');
+        if (s.hasScreenshot) {
+          img.src = apiUrl('/api/gpb/screenshot?t=' + Date.now());
+          img.style.display = 'block';
+          empty.style.display = 'none';
+        } else {
+          img.style.display = 'none';
+          empty.style.display = 'block';
+        }
+      } catch (e) {
+        showMsg('Ошибка обновления статуса: ' + e.message, true);
+      }
+    };
+
+    const loadConfig = async () => {
+      const c = await req('/api/config');
+      document.getElementById('cfg-ff-url').value = c.firefly_url || '';
+      document.getElementById('cfg-ff-token').value = '';
+      document.getElementById('cfg-ff-token').placeholder = c.firefly_token_saved
+        ? 'Токен сохранён в vault.enc (оставьте пустым)'
+        : 'Вставьте Personal Access Token Firefly III';
+      document.getElementById('cfg-cron').value = c.cron_schedule || '15 */4 * * *';
+      document.getElementById('cfg-days').value = c.lookback_days || 14;
+      document.getElementById('cfg-otp-timeout').value = c.otp_timeout_seconds || 180;
+      document.getElementById('cfg-log').value = c.log_level || 'info';
+      document.getElementById('cfg-zen').checked = Boolean(c.enable_zenplugins);
+      document.getElementById('cfg-auto-acc').checked = c.auto_create_discovered_accounts !== false;
+    };
+
+    const loadLogs = async () => {
+      const data = await req('/api/logs');
+      const box = document.getElementById('logs');
+      if (!data.logs || !data.logs.length) {
+        box.textContent = 'Событий пока нет.';
+        return;
+      }
+      box.textContent = data.logs
+        .map((l) => '[' + l.ts.slice(11, 19) + '] [' + l.level.toUpperCase() + '] [' + l.scope + '] ' + l.message)
+        .join('\\n');
+    };
+
+    document.getElementById('btn-refresh').onclick = () => {
+      loadStatus();
+      loadAccounts().catch(() => {});
+      loadLogs();
+    };
+
+    document.getElementById('btn-add-acc').onclick = () => {
+      const n = accountsState.length + 1;
+      accountsState.push({
+        bankAccountId: 'gpb-manual-' + Date.now(),
+        bankName: 'Новый счёт ГПБ ' + n,
+        fireflyName: 'Новый счёт ГПБ ' + n,
+        last4: '',
+        kind: 'card',
+        currency: 'RUB',
+        balance: null,
+        accountRole: 'defaultAsset',
+        enabled: true,
+      });
+      renderAccounts();
+    };
+
+    document.getElementById('btn-save-acc').onclick = async () => {
+      try {
+        const res = await req('/api/accounts', 'POST', { accounts: accountsState });
+        accountsState = res.accounts || accountsState;
+        renderAccounts();
+        showMsg('Список карт и счетов сохранён. Переводы между ними будут учтены как transfer.');
+        loadStatus();
+      } catch (e) { showMsg(e.message, true); }
+    };
+
+    document.getElementById('btn-connect').onclick = async () => {
+      try {
+        await req('/api/gpb/connect', 'POST');
+        showMsg('Запущено подключение к Газпромбанку и поиск всех карт и счетов.');
+        loadStatus();
+      } catch (e) { showMsg(e.message, true); }
+    };
+
+    document.getElementById('btn-sync').onclick = async () => {
+      try {
+        await req('/api/sync', 'POST');
+        showMsg('Синхронизация всех включённых карт и счетов Газпромбанка запущена.');
+        loadStatus();
+      } catch (e) { showMsg(e.message, true); }
+    };
+
+    document.getElementById('btn-dump').onclick = async () => {
+      try {
+        await req('/api/gpb/dump', 'POST');
+        showMsg('Запущена диагностика структуры API и каталога счетов Газпромбанка.');
+        loadStatus();
+      } catch (e) { showMsg(e.message, true); }
+    };
+
+    document.getElementById('btn-reset').onclick = async () => {
+      try {
+        await req('/api/gpb/reset-session', 'POST');
+        showMsg('Профиль сессии и скриншоты Газпромбанка удалены.');
+        loadStatus();
+        loadLogs();
+      } catch (e) { showMsg(e.message, true); }
+    };
+
+    document.getElementById('btn-otp-send').onclick = async () => {
+      const input = document.getElementById('otp-input');
+      const val = input.value;
+      input.value = '';
+      try {
+        await req('/api/gpb/otp', 'POST', { value: val });
+        showMsg('Значение передано в активную сессию банка.');
+        loadStatus();
+      } catch (e) { showMsg(e.message, true); }
+    };
+
+    document.getElementById('btn-otp-cancel').onclick = async () => {
+      try {
+        await req('/api/gpb/cancel', 'POST');
+        showMsg('Ожидание ввода отменено.');
+        loadStatus();
+      } catch (e) { showMsg(e.message, true); }
+    };
+
+    document.getElementById('cfg-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await req('/api/config', 'POST', {
+          firefly_url: document.getElementById('cfg-ff-url').value.trim(),
+          firefly_token: document.getElementById('cfg-ff-token').value.trim(),
+          cron_schedule: document.getElementById('cfg-cron').value.trim(),
+          lookback_days: Number(document.getElementById('cfg-days').value),
+          otp_timeout_seconds: Number(document.getElementById('cfg-otp-timeout').value),
+          log_level: document.getElementById('cfg-log').value,
+          enable_zenplugins: document.getElementById('cfg-zen').checked,
+          auto_create_discovered_accounts: document.getElementById('cfg-auto-acc').checked,
+        });
+        showMsg('Настройки сохранены локально. Секреты зашифрованы в /data/vault.enc.');
+        await loadConfig();
+        await loadStatus();
+      } catch (e) { showMsg(e.message, true); }
+    };
+
+    loadConfig().catch(() => {});
+    loadAccounts().catch(() => {});
+    loadStatus();
+    loadLogs();
+    setInterval(() => { loadStatus(); loadLogs(); }, 3500);
+  </script>
+</body>
+</html>`;
+}

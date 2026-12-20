@@ -1,0 +1,30 @@
+services:
+  firefly_zenbridge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: firefly-zenbridge
+    restart: unless-stopped
+    shm_size: "1gb"
+    # Привязка строго к loopback — не открывает веб-страницу аддона во внешнюю сеть
+    ports:
+      - "127.0.0.1:8099:8099"
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+      INGRESS_PORT: "8099"
+      HA_INGRESS_ONLY: "false"
+      CHROMIUM_PATH: /usr/bin/chromium
+      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+      TZ: Europe/Moscow
+    volumes:
+      - ./data:/data
+      - /etc/localtime:/etc/localtime:ro
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

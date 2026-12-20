@@ -1,0 +1,60 @@
+name: Firefly ZenBridge
+version: "2.1.0"
+slug: firefly_zenbridge
+description: >-
+  Полностью автономный локальный мост между всеми картами и счетами Газпромбанка
+  и Firefly III v1 с собственной веб-страницей выбора счетов и настройки (HA Ingress).
+url: https://github.com/local/firefly-zenbridge
+arch:
+  - amd64
+  - aarch64
+startup: services
+boot: auto
+init: false
+ingress: true
+ingress_port: 8099
+panel_title: ZenBridge
+panel_icon: mdi:bank-transfer
+map:
+  - type: addon_config
+    read_only: false
+  - type: data
+    read_only: false
+    path: /data
+options:
+  firefly_url: "http://homeassistant.local:8080"
+  firefly_token: ""
+  cron_schedule: "15 */4 * * *"
+  lookback_days: 14
+  otp_timeout_seconds: 180
+  log_level: "info"
+  save_debug_screenshots: true
+  auto_create_discovered_accounts: true
+  enable_zenplugins: false
+  zenplugins_repo: "https://github.com/zenmoney/ZenPlugins.git"
+  zenplugins_branch: "master"
+  account_currency: "RUB"
+  headless: true
+  extra_ca_pem_path: ""
+schema:
+  firefly_url: url
+  firefly_token: password
+  cron_schedule: str
+  lookback_days: int(1,365)
+  otp_timeout_seconds: int(30,900)
+  log_level: list(debug|info|warn|error)
+  save_debug_screenshots: bool
+  auto_create_discovered_accounts: bool
+  enable_zenplugins: bool
+  zenplugins_repo: str
+  zenplugins_branch: str
+  account_currency: str
+  headless: bool
+  extra_ca_pem_path: str?
+environment:
+  NODE_ENV: production
+  INGRESS_PORT: "8099"
+  HA_INGRESS_ONLY: "true"
+  CHROMIUM_PATH: /usr/bin/chromium
+  NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+  TZ: Europe/Moscow

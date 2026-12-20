@@ -1,0 +1,347 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import {
+  loadDiscoveredAccounts,
+  mergeAccountsWithMappings,
+  saveDiscoveredAccounts,
+} from './config.js';
+import { normalizeTransactionsLocally } from './normalizer.js';
+import { clearGpbSession, runGpbPlaywright } from './parsers/gpb-playwright.js';
+
+export function buildExternalId({
+  source,
+  account,
+  date,
+  amount,
+  description,
+  bankOperationId,
+  collisionIndex = 0,
+}) {
+  const day = String(date || '').slice(0, 10);
+  const base = bankOperationId
+    ? `${source}:id:${bankOperationId}`
+    : `${source}|${String(account).toLowerCase()}|${day}|${Number(amount).toFixed(2)}|${String(description || '').trim().toLowerCase()}|#${collisionIndex}`;
+  return 'zb-' + crypto.createHash('sha256').update(base).digest('hex').slice(0, 24);
+}
+
+/**
+ * Автономный оркестратор синхронизации (все выбранные карты и счета Газпромбанка → Firefly III).
+ */
+export class SyncEngine {
+  constructor({ config, logger, firefly, zenRuntime, otpQueue }) {
+    this.config = config;
+    this.logger = logger;
+    this.firefly = firefly;
+    this.zenRuntime = zenRuntime;
+    this.otpQueue = otpQueue;
+    this.running = false;
+    this.lastRunMode = null;
+  }
+
+  loadState() {
+    if (!fs.existsSync(this.config.stateFile)) {
+      return {
+        lastSyncAt: null,
+        gpbConnected: false,
+        sources: {},
+        stats: { created: 0, skipped: 0, transfers: 0, blockedThirdParty: 0 },
+      };
+    }
+    try {
+      return JSON.parse(fs.readFileSync(this.config.stateFile, 'utf8'));
+    } catch {
+      return {
+        lastSyncAt: null,
+        gpbConnected: false,
+        sources: {},
+        stats: { created: 0, skipped: 0, transfers: 0, blockedThirdParty: 0 },
+      };
+    }
+  }
+
+  saveState(state) {
+    fs.writeFileSync(this.config.stateFile, JSON.stringify(state, null, 2), { mode: 0o600 });
+    try {
+      fs.chmodSync(this.config.stateFile, 0o600);
+    } catch {
+      // ignore
+    }
+  }
+
+  getAccountsCatalog() {
+    const discovered = loadDiscoveredAccounts(this.config);
+    return mergeAccountsWithMappings(discovered, this.config.accountMappings || []);
+  }
+
+  resetGpb() {
+    clearGpbSession(this.config, this.logger);
+    const state = this.loadState();
+    state.gpbConnected = false;
+    delete state.sources.gazprombank;
+    this.saveState(state);
+  }
+
+  async runSync({ trigger = 'cron', interactive = false, dumpOnly = false } = {}) {
+    if (this.running) {
+      return { skipped: true, reason: 'Операция уже выполняется' };
+    }
+
+    this.running = true;
+    this.lastRunMode = dumpOnly ? 'dump' : interactive ? 'connect' : 'sync';
+    const startedAt = new Date().toISOString();
+    const state = this.loadState();
+
+    try {
+      const result = await this.fetchGpb({ interactive, dumpOnly });
+      const fetchedAccounts = result.accounts || [];
+
+      // Сохраняем полный каталог обнаруженных карт и счетов для выбора в веб-интерфейсе
+      const existingDiscovered = loadDiscoveredAccounts(this.config);
+      const mergedDiscovered = mergeAccountsWithMappings(fetchedAccounts, existingDiscovered);
+      if (mergedDiscovered.length > 0) {
+        saveDiscoveredAccounts(this.config, mergedDiscovered);
+      }
+
+      // Применяем пользовательские настройки (enabled / fireflyName / accountRole)
+      const catalog = mergeAccountsWithMappings(mergedDiscovered, this.config.accountMappings || []);
+      const activeAccounts = catalog.filter((acc) => acc.enabled !== false);
+      const byBankId = new Map(catalog.map((acc) => [acc.bankAccountId, acc]));
+      const byBankName = new Map(catalog.map((acc) => [acc.bankName.toLowerCase(), acc]));
+
+      const resolveAccountEntry = (tx) => {
+        if (tx.bankAccountId && byBankId.has(tx.bankAccountId)) {
+          return byBankId.get(tx.bankAccountId);
+        }
+        if (tx.accountLast4) {
+          const hit = catalog.find((a) => a.last4 && a.last4 === tx.accountLast4);
+          if (hit) return hit;
+        }
+        const key = String(tx.account || '').toLowerCase();
+        if (byBankName.has(key)) return byBankName.get(key);
+        return null;
+      };
+
+      // Переводим имена счетов в выбранные пользователем названия Firefly III
+      // и отбрасываем операции отключённых пользователем счетов
+      const mappedRawTx = [];
+      const occurrenceCounter = new Map();
+
+      for (const tx of result.transactions || []) {
+        const accEntry = resolveAccountEntry(tx);
+        if (accEntry && accEntry.enabled === false) {
+          continue;
+        }
+        const targetFireflyName = accEntry?.fireflyName || tx.account || 'Счёт ГПБ';
+        const sig = `gazprombank|${targetFireflyName}|${String(tx.date).slice(0, 10)}|${Number(tx.amount).toFixed(2)}|${String(tx.description).trim().toLowerCase()}`;
+        const idx = occurrenceCounter.get(sig) || 0;
+        occurrenceCounter.set(sig, idx + 1);
+
+        mappedRawTx.push({
+          ...tx,
+          account: targetFireflyName,
+          accountLast4: accEntry?.last4 || tx.accountLast4 || '',
+          externalId: buildExternalId({
+            ...tx,
+            source: 'gazprombank',
+            account: targetFireflyName,
+            collisionIndex: idx,
+          }),
+        });
+      }
+
+      const ownedAccountNames = [...new Set(activeAccounts.map((a) => a.fireflyName))];
+      const accountAliases = activeAccounts.map((a) => ({
+        bankAccountId: a.bankAccountId,
+        bankName: a.bankName,
+        fireflyName: a.fireflyName,
+        last4: a.last4,
+      }));
+
+      const normalized = normalizeTransactionsLocally({
+        rawTransactions: mappedRawTx,
+        ownedAccounts: ownedAccountNames,
+        accountAliases,
+      });
+
+      let created = 0;
+      let skippedDuplicates = 0;
+      let transfers = 0;
+      let pushErrors = 0;
+
+      if (!dumpOnly && this.firefly.isConfigured()) {
+        const accountIdMap = new Map();
+        const existingFireflyAccounts = await this.firefly.listAccounts('asset', true).catch(() => []);
+        for (const fa of existingFireflyAccounts) {
+          if (fa.name) {
+            accountIdMap.set(fa.name.trim().toLowerCase(), fa.id);
+          }
+        }
+
+        // Создаём или находим все включённые пользователем карты и счета в Firefly III
+        for (const acc of activeAccounts) {
+          if (!this.config.autoCreateDiscoveredAccounts && !accountIdMap.has(acc.fireflyName.toLowerCase())) {
+            continue;
+          }
+          try {
+            const noteText = [
+              'Создано Firefly ZenBridge (локальный режим)',
+              acc.bankName ? `Продукт банка: ${acc.bankName}` : '',
+              acc.last4 ? `•• ${acc.last4}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+
+            const ensured = await this.firefly.ensureAssetAccount({
+              name: acc.fireflyName,
+              accountRole: acc.accountRole || 'defaultAsset',
+              currencyCode: acc.currency || this.config.accountCurrency,
+              notes: noteText,
+            });
+            accountIdMap.set(acc.fireflyName.trim().toLowerCase(), ensured.id);
+          } catch (err) {
+            this.logger.warn('sync', `Не удалось проверить счёт "${acc.fireflyName}": ${err.message}`);
+          }
+        }
+
+        for (const op of normalized.operations) {
+          try {
+            const srcId = accountIdMap.get(String(op.sourceAccount || '').trim().toLowerCase());
+            const dstId = accountIdMap.get(String(op.destinationAccount || '').trim().toLowerCase());
+
+            // Для перевода обязательно передаём оба ID/имени своих счетов,
+            // чтобы Firefly III записал именно transfer, а не двойной расход/доход
+            const pushResult = await this.firefly.createTransaction({
+              type: op.type,
+              date: op.date,
+              amount: op.amount,
+              currencyCode: op.currency || this.config.accountCurrency,
+              description: op.description,
+              sourceId: op.type === 'deposit' ? undefined : srcId,
+              sourceName: srcId ? undefined : op.sourceAccount,
+              destinationId: op.type === 'withdrawal' ? undefined : dstId,
+              destinationName: dstId ? undefined : op.destinationAccount,
+              categoryName: op.category,
+              externalId: op.externalId,
+              internalReference: (op.mergedFromIds || []).join(',').slice(0, 250),
+              tags: op.tags || [],
+              notes: op.rationale || `ZenBridge (${trigger})`,
+            });
+
+            if (pushResult.skippedDuplicate) {
+              skippedDuplicates += 1;
+            } else {
+              created += 1;
+              if (op.type === 'transfer') transfers += 1;
+            }
+          } catch (err) {
+            pushErrors += 1;
+            this.logger.error('sync', `Ошибка записи операции ${op.externalId}: ${err.message}`);
+          }
+        }
+      }
+
+      const summary = {
+        trigger,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        transport: result.transport,
+        discoveredAccountsCount: catalog.length,
+        enabledAccountsCount: activeAccounts.length,
+        rawCount: mappedRawTx.length,
+        normalizedCount: normalized.operations.length,
+        created,
+        skippedDuplicates,
+        transfers,
+        singleLegTransfers: normalized.singleLegTransfersCount || 0,
+        pushErrors,
+        blockedThirdParty: result.blockedThirdParty || 0,
+        endpointsCount: result.endpoints?.length || 0,
+        dryRun: !this.firefly.isConfigured(),
+      };
+
+      state.gpbConnected = true;
+      state.lastSyncAt = summary.finishedAt;
+      state.lastSummary = summary;
+      state.sources.gazprombank = {
+        lastOkAt: summary.finishedAt,
+        transport: result.transport,
+        fetched: mappedRawTx.length,
+        accountsCount: catalog.length,
+        blockedThirdParty: result.blockedThirdParty || 0,
+        error: null,
+      };
+      state.stats = {
+        created: (state.stats?.created || 0) + created,
+        skipped: (state.stats?.skipped || 0) + skippedDuplicates,
+        transfers: (state.stats?.transfers || 0) + transfers,
+        blockedThirdParty: (state.stats?.blockedThirdParty || 0) + (result.blockedThirdParty || 0),
+      };
+      this.saveState(state);
+
+      return summary;
+    } catch (err) {
+      const safeErr = this.logger.redact(err.message);
+      state.sources.gazprombank = {
+        ...(state.sources.gazprombank || {}),
+        lastErrorAt: new Date().toISOString(),
+        error: safeErr,
+      };
+      this.saveState(state);
+      throw err;
+    } finally {
+      this.running = false;
+      this.lastRunMode = null;
+    }
+  }
+
+  async fetchGpb({ interactive = false, dumpOnly = false }) {
+    if (!dumpOnly && !interactive && this.config.enableZenPlugins) {
+      try {
+        await this.zenRuntime.ensureRepoSynced();
+        const zenResult = await this.zenRuntime.runPlugin('gazprombank', {});
+        if (zenResult.supported && Array.isArray(zenResult.transactions)) {
+          const normalizedZenAccounts = (zenResult.accounts || []).map((acc, i) => ({
+            bankAccountId: `gpb-zen-${String(acc.id || i).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40)}`,
+            bankName: String(acc.title || acc.name || `Счёт ГПБ ${i + 1}`),
+            fireflyName: String(acc.title || acc.name || `Счёт ГПБ ${i + 1}`),
+            last4: String(acc.syncID?.[0] || '').replace(/\D/g, '').slice(-4),
+            kind: /credit/i.test(acc.type || '')
+              ? 'credit'
+              : /deposit|saving/i.test(acc.type || '')
+              ? 'savings'
+              : 'card',
+            currency: String(acc.instrument || this.config.accountCurrency || 'RUB').toUpperCase(),
+            balance: Number.isFinite(Number(acc.balance)) ? Number(acc.balance) : null,
+            accountRole: /credit/i.test(acc.type || '')
+              ? 'ccAsset'
+              : /deposit|saving/i.test(acc.type || '')
+              ? 'savingAsset'
+              : 'defaultAsset',
+            enabled: true,
+          }));
+          return {
+            source: 'gazprombank',
+            transport: 'zenplugins',
+            accounts: normalizedZenAccounts,
+            transactions: zenResult.transactions,
+            blockedThirdParty: 0,
+            endpoints: [],
+          };
+        }
+      } catch (err) {
+        this.logger.warn(
+          'sync',
+          `ZenPlugin ГПБ недоступен (${err.message}), переход на Playwright fallback`
+        );
+      }
+    }
+
+    return runGpbPlaywright({
+      config: this.config,
+      logger: this.logger,
+      otpQueue: this.otpQueue,
+      dumpOnly,
+      interactive,
+    });
+  }
+}

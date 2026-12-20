@@ -1,0 +1,21 @@
+{
+  "name": "firefly-zenbridge",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Autonomous local Home Assistant Add-on syncing Gazprombank to Firefly III via Ingress web UI with AES-256-GCM vault and strict third-party request blocking.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "sync:once": "node src/index.js --once",
+    "check": "node --check src/index.js && node --check src/config.js && node --check src/logger.js && node --check src/vault.js && node --check src/normalizer.js && node --check src/otp-queue.js && node --check src/firefly-client.js && node --check src/zen-runtime.js && node --check src/sync-engine.js && node --check src/web-server.js && node --check src/web-ui.js && node --check src/parsers/gpb-playwright.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "esbuild": "^0.25.0",
+    "node-cron": "^3.0.3",
+    "playwright-core": "^1.51.1"
+  }
+}
