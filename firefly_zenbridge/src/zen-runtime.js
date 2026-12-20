@@ -7,9 +7,16 @@ import esbuild from 'esbuild';
 
 const execFileAsync = promisify(execFile);
 
-// На текущем этапе разрешён исключительно Газпромбанк
-const PLUGIN_DIR_MAP = {
-  gazprombank: 'src/plugins/gazprombank',
+// Возможные пути плагина Газпромбанка в ZenPlugins (проверяются динамически).
+// Примечание: в актуальной ветке master github.com/zenmoney/ZenPlugins
+// gazprombank (companyId 4417) упоминается в description.json, но активный
+// каталог src/plugins/gazprombank отсутствует — поэтому основным транспортом служит Playwright.
+const PLUGIN_CANDIDATES = {
+  gazprombank: [
+    'src/plugins/gazprombank',
+    'src/plugins/gpb',
+    'src/plugins/gazprombank-ru',
+  ],
 };
 
 const ALLOWED_OUTBOUND_SUFFIXES = ['.gazprombank.ru', '.gpb.ru'];
@@ -36,16 +43,48 @@ function isAllowedUrl(rawUrl) {
   return ALLOWED_OUTBOUND_SUFFIXES.some((suffix) => host === suffix.slice(1) || host.endsWith(suffix));
 }
 
-/**
- * Изолированный эмулятор ZenMoney runtime поверх Node vm.Context.
- * - Без eval() в основном realm (codeGeneration: strings/wasm disabled).
- * - Строгий allowlist исходящих HTTPS-запросов: только домены Газпромбанка.
- */
 export class ZenPluginRuntime {
   constructor({ config, logger, otpQueue }) {
     this.config = config;
     this.logger = logger;
     this.otpQueue = otpQueue;
+  }
+
+  inspectRepo(sourceId = 'gazprombank') {
+    const repoDir = this.config.zenDir;
+    const pluginsRoot = path.join(repoDir, 'src', 'plugins');
+    const exists = fs.existsSync(pluginsRoot);
+    let availablePlugins = [];
+    let matchedDir = null;
+
+    if (exists) {
+      try {
+        availablePlugins = fs
+          .readdirSync(pluginsRoot, { withFileTypes: true })
+          .filter((d) => d.isDirectory())
+          .map((d) => d.name)
+          .sort();
+      } catch {
+        availablePlugins = [];
+      }
+
+      const exact = availablePlugins.find((name) =>
+        /^(gazprombank|gpb)/i.test(name)
+      );
+      if (exact) {
+        matchedDir = `src/plugins/${exact}`;
+      }
+    }
+
+    return {
+      enabled: Boolean(this.config.enableZenPlugins),
+      repoPresent: fs.existsSync(path.join(repoDir, '.git')),
+      pluginsRootExists: exists,
+      pluginsCount: availablePlugins.length,
+      gazprombankPluginFound: Boolean(matchedDir),
+      matchedDir,
+      entryPath: this.getPluginEntry(sourceId),
+    };
   }
 
   async ensureRepoSynced() {
@@ -72,6 +111,13 @@ export class ZenPluginRuntime {
         this.logger.debug('zen', 'Обновление ZenPlugins (git pull --ff-only)');
         await execFileAsync('git', ['-C', repoDir, 'pull', '--ff-only'], { timeout: 60000 });
       }
+      const status = this.inspectRepo('gazprombank');
+      if (!status.gazprombankPluginFound) {
+        this.logger.warn(
+          'zen',
+          `В клонированном ZenPlugins (папок плагинов: ${status.pluginsCount}) нет реализации gazprombank — используется Playwright`
+        );
+      }
       return true;
     } catch (err) {
       this.logger.warn('zen', `Не удалось синхронизировать ZenPlugins: ${err.message}`);
@@ -80,14 +126,14 @@ export class ZenPluginRuntime {
   }
 
   getPluginEntry(sourceId) {
-    const rel = PLUGIN_DIR_MAP[sourceId];
-    if (!rel) return null;
-    const pluginDir = path.resolve(this.config.zenDir, rel);
-    if (!pluginDir.startsWith(this.config.zenDir + path.sep)) return null;
-
-    for (const candidate of ['index.ts', 'index.js']) {
-      const full = path.join(pluginDir, candidate);
-      if (fs.existsSync(full)) return full;
+    const candidates = PLUGIN_CANDIDATES[sourceId] || [];
+    for (const rel of candidates) {
+      const pluginDir = path.resolve(this.config.zenDir, rel);
+      if (!pluginDir.startsWith(this.config.zenDir + path.sep)) continue;
+      for (const file of ['index.ts', 'index.js']) {
+        const full = path.join(pluginDir, file);
+        if (fs.existsSync(full)) return full;
+      }
     }
     return null;
   }
@@ -110,7 +156,10 @@ export class ZenPluginRuntime {
   async runPlugin(sourceId, { preferences = {}, fromDate }) {
     const entryPath = this.getPluginEntry(sourceId);
     if (!entryPath) {
-      return { supported: false, reason: `Плагин ZenPlugins для «${sourceId}» не найден` };
+      return {
+        supported: false,
+        reason: `В репозитории ZenPlugins отсутствует активный каталог src/plugins/${sourceId}`,
+      };
     }
 
     this.logger.info('zen', `Сборка плагина ${sourceId} через esbuild`);

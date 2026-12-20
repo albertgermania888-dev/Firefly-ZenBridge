@@ -259,16 +259,18 @@ export class SyncEngine {
         dryRun: !this.firefly.isConfigured(),
       };
 
-      state.gpbConnected = true;
+      state.gpbConnected = catalog.length > 0 || mappedRawTx.length > 0;
       state.lastSyncAt = summary.finishedAt;
       state.lastSummary = summary;
       state.sources.gazprombank = {
         lastOkAt: summary.finishedAt,
         transport: result.transport,
+        diagnosis: result.diagnosis || (state.gpbConnected ? 'OK' : 'NO_DATA_EXTRACTED'),
+        mainNavStatus: result.mainNavStatus ?? null,
         fetched: mappedRawTx.length,
         accountsCount: catalog.length,
         blockedThirdParty: result.blockedThirdParty || 0,
-        error: null,
+        error: state.gpbConnected ? null : 'Не удалось получить ни одного счёта или операции (проверьте отчёт отладки)',
       };
       state.stats = {
         created: (state.stats?.created || 0) + created,
@@ -281,6 +283,7 @@ export class SyncEngine {
       return summary;
     } catch (err) {
       const safeErr = this.logger.redact(err.message);
+      state.gpbConnected = false;
       state.sources.gazprombank = {
         ...(state.sources.gazprombank || {}),
         lastErrorAt: new Date().toISOString(),
@@ -295,9 +298,11 @@ export class SyncEngine {
   }
 
   async fetchGpb({ interactive = false, dumpOnly = false }) {
+    let zenStatus = this.zenRuntime.inspectRepo('gazprombank');
     if (!dumpOnly && !interactive && this.config.enableZenPlugins) {
       try {
         await this.zenRuntime.ensureRepoSynced();
+        zenStatus = this.zenRuntime.inspectRepo('gazprombank');
         const zenResult = await this.zenRuntime.runPlugin('gazprombank', {});
         if (zenResult.supported && Array.isArray(zenResult.transactions)) {
           const normalizedZenAccounts = (zenResult.accounts || []).map((acc, i) => ({
@@ -322,12 +327,14 @@ export class SyncEngine {
           return {
             source: 'gazprombank',
             transport: 'zenplugins',
+            diagnosis: 'OK',
             accounts: normalizedZenAccounts,
             transactions: zenResult.transactions,
             blockedThirdParty: 0,
             endpoints: [],
           };
         }
+        this.logger.warn('sync', `${zenResult.reason || 'ZenPlugin недоступен'} — запуск Playwright`);
       } catch (err) {
         this.logger.warn(
           'sync',
@@ -342,6 +349,7 @@ export class SyncEngine {
       otpQueue: this.otpQueue,
       dumpOnly,
       interactive,
+      zenStatus,
     });
   }
 }

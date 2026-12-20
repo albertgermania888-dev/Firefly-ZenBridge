@@ -36,7 +36,7 @@ export function OverviewView({ tree, onNavigate, onOpenFile }: OverviewViewProps
       <section className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
         <div className="max-w-2xl space-y-2">
           <p className="text-xs font-medium text-slate-500">
-            Версия 2.0 · Home Assistant Ingress · Без Gemini API и Telegram
+            Версия 2.2 · Home Assistant Ingress · Выгрузка отладки · Без Gemini API и Telegram
           </p>
           <h1 className="text-3xl font-semibold tracking-tight text-slate-900 [text-wrap:balance]">
             Автономный мост Газпромбанк → Firefly III
@@ -44,7 +44,8 @@ export function OverviewView({ tree, onNavigate, onOpenFile }: OverviewViewProps
           <p className="text-sm leading-relaxed text-slate-600">
             После входа в Газпромбанк аддон автоматически находит все карты, текущие и
             накопительные счета, вклады и кредитные карты, предлагает выбрать и переименовать их для
-            Firefly III и корректно учитывает переводы между любыми из них.
+            Firefly III, корректно учитывает переводы между любыми из них и позволяет скачать
+            обезличенный пакет отладки (JSON, HTML, PNG, логи).
           </p>
         </div>
 

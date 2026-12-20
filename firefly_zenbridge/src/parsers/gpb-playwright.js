@@ -1,18 +1,101 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 
-const GPB_ENTRY_URL = 'https://online.gpb.ru/';
+const DEFAULT_GPB_URL = 'https://online.gpb.ru/';
 const GPB_ALLOWED_HOST = /(?:^|\.)(?:gpb\.ru|gazprombank\.ru)$/i;
 
+const SENSITIVE_HEADER_NAMES = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+  'x-auth-token',
+  'x-access-token',
+  'x-xsrf-token',
+  'x-csrf-token',
+  'x-session-id',
+]);
+
+function sanitizeUrlForDebug(rawUrl) {
+  if (!rawUrl) return '';
+  if (rawUrl.startsWith('data:')) return 'data:[omitted]';
+  if (rawUrl.startsWith('blob:')) return 'blob:[omitted]';
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname}`.slice(0, 200);
+  } catch {
+    return String(rawUrl).split('?')[0].slice(0, 200);
+  }
+}
+
+function sanitizeHeaders(headersObj) {
+  const clean = {};
+  for (const [k, v] of Object.entries(headersObj || {})) {
+    const lower = k.toLowerCase();
+    clean[lower] = SENSITIVE_HEADER_NAMES.has(lower) ? '[REDACTED]' : String(v).slice(0, 200);
+  }
+  return clean;
+}
+
+function sanitizeHtmlSnapshot(rawHtml, logger) {
+  let html = String(rawHtml || '').slice(0, 350_000);
+  // Вырезаем тело inline <script> тегов, чтобы туда не попали токены/CSRF/сессионные данные
+  html = html.replace(/<script\b([^>]*)>[\s\S]*?<\/script>/gi, '<script$1>/* stripped */</script>');
+  // Очищаем value у input-полей
+  html = html.replace(/(<input\b[^>]*\bvalue=)(["'])[^"']*\2/gi, '$1""');
+  return logger.redact(html).slice(0, 250_000);
+}
+
+function checkRussianCaCerts() {
+  const rootPath = '/usr/local/share/ca-certificates/russian-trusted/russian_trusted_root_ca.crt';
+  const subPath = '/usr/local/share/ca-certificates/russian-trusted/russian_trusted_sub_ca.crt';
+  const sysBundle = '/etc/ssl/certs/ca-certificates.crt';
+  const inspect = (p) => {
+    try {
+      const st = fs.statSync(p);
+      return { exists: true, bytes: st.size };
+    } catch {
+      return { exists: false, bytes: 0 };
+    }
+  };
+  return {
+    russianRootCa: inspect(rootPath),
+    russianSubCa: inspect(subPath),
+    systemBundle: inspect(sysBundle),
+    nodeExtraCaCerts: process.env.NODE_EXTRA_CA_CERTS || '',
+  };
+}
+
+function resolveSafeEntryUrl(candidate) {
+  try {
+    const u = new URL(candidate || DEFAULT_GPB_URL);
+    if (u.protocol === 'https:' && GPB_ALLOWED_HOST.test(u.hostname)) {
+      return u.toString();
+    }
+  } catch {
+    // fallback
+  }
+  return DEFAULT_GPB_URL;
+}
+
+function writePrivateFile(filePath, content) {
+  fs.writeFileSync(filePath, content, { mode: 0o600 });
+  try {
+    fs.chmodSync(filePath, 0o600);
+  } catch {
+    // ignore
+  }
+}
+
 /**
- * Автономный парсер Газпромбанка (Playwright + Chromium).
- * - Обнаруживает ВСЕ карты, текущие счета, накопительные счета, вклады и кредитные карты банка
- *   с их оригинальными названиями, последними 4 цифрами, валютой и балансом.
- * - Блокирует ВСЕ исходящие запросы к сторонним трекерам/аналитике вне *.gpb.ru и *.gazprombank.ru.
- * - Интерактивный ввод телефона и SMS/OTP идёт строго через локальную веб-страницу аддона.
- * - Скриншоты пишутся в /data/debug/gpb_latest.png с правами 0600.
+ * Автономный парсер Газпромбанка (Playwright + Chromium) с расширенной диагностикой.
+ * - Маскирует HeadlessChrome в User-Agent и скрывает navigator.webdriver.
+ * - Детектирует HTTP 403 / WAF Forbidden / Transaction ID / TLS-ошибки и пишет понятный диагноз.
+ * - Сохраняет обезличенный отладочный пакет (/data/debug/report_latest.json,
+ *   gpb_dom_latest.html, gpb_latest.png), доступный для скачивания в веб-UI.
  */
 export async function runGpbPlaywright({
   config,
@@ -20,6 +103,7 @@ export async function runGpbPlaywright({
   otpQueue,
   dumpOnly = false,
   interactive = false,
+  zenStatus = null,
 }) {
   const profileDir = path.join(config.profilesDir, 'gazprombank');
   fs.mkdirSync(profileDir, { recursive: true });
@@ -30,10 +114,29 @@ export async function runGpbPlaywright({
   }
 
   const latestShotPath = path.join(config.debugDir, 'gpb_latest.png');
+  const latestReportPath = path.join(config.debugDir, 'report_latest.json');
+  const latestHtmlPath = path.join(config.debugDir, 'gpb_dom_latest.html');
+
+  const entryUrl = resolveSafeEntryUrl(config.gpbEntryUrl);
   const capturedEndpoints = [];
   const accountsMap = new Map();
   const rawOperations = [];
+  const networkTrace = [];
+  const blockedHosts = {};
+  const consoleMessages = [];
+  const pageErrors = [];
+  const redirectChain = [];
   let blockedThirdParty = 0;
+  let mainNavStatus = null;
+  let mainNavHeaders = {};
+  let diagnosis = 'UNKNOWN';
+  let transactionId = '';
+  let userAgentUsed = '';
+  let webdriverFlag = null;
+  let browserVersion = '';
+  let domDiagnostics = null;
+  let fatalError = null;
+  let finalUrl = entryUrl;
 
   let context = null;
   let page = null;
@@ -55,53 +158,275 @@ export async function runGpbPlaywright({
     }
   };
 
+  const captureDomDiagnostics = async () => {
+    if (!page) return;
+    try {
+      finalUrl = sanitizeUrlForDebug(page.url());
+      const rawHtml = await page.content().catch(() => '');
+      if (rawHtml) {
+        writePrivateFile(latestHtmlPath, sanitizeHtmlSnapshot(rawHtml, logger));
+      }
+      domDiagnostics = await page
+        .evaluate(() => {
+          const inputs = [...document.querySelectorAll('input')].slice(0, 25).map((el) => ({
+            type: el.getAttribute('type') || 'text',
+            name: el.getAttribute('name') || '',
+            id: el.getAttribute('id') || '',
+            autocomplete: el.getAttribute('autocomplete') || '',
+            placeholder: (el.getAttribute('placeholder') || '').slice(0, 60),
+            visible: Boolean(el.offsetParent),
+          }));
+          const buttons = [...document.querySelectorAll('button, a[role="button"]')].slice(0, 25).map((el) => ({
+            text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 50),
+            type: el.getAttribute('type') || '',
+            visible: Boolean(el.offsetParent),
+          }));
+          const iframes = [...document.querySelectorAll('iframe')].slice(0, 10).map((el) => ({
+            src: (el.getAttribute('src') || '').split('?')[0].slice(0, 120),
+          }));
+          return {
+            title: (document.title || '').slice(0, 120),
+            textPreview: (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 1200),
+            inputsCount: document.querySelectorAll('input').length,
+            buttonsCount: document.querySelectorAll('button').length,
+            formsCount: document.querySelectorAll('form').length,
+            iframesCount: document.querySelectorAll('iframe').length,
+            inputs,
+            buttons,
+            iframes,
+          };
+        })
+        .catch(() => null);
+
+      if (domDiagnostics) {
+        domDiagnostics.textPreview = logger.redact(domDiagnostics.textPreview);
+        domDiagnostics.inputs = domDiagnostics.inputs.map((inp) => ({
+          ...inp,
+          placeholder: logger.redact(inp.placeholder),
+        }));
+      }
+    } catch (err) {
+      logger.warn('gpb', `Ошибка сбора DOM-диагностики: ${err.message}`);
+    }
+  };
+
+  const writeDebugReport = () => {
+    const report = {
+      generatedAt: new Date().toISOString(),
+      mode: dumpOnly ? 'dump' : interactive ? 'connect' : 'sync',
+      diagnosis,
+      fatalError: fatalError ? logger.redact(fatalError) : null,
+      wafTransactionId: transactionId || null,
+      entryUrl,
+      finalUrl,
+      mainNavStatus,
+      mainNavHeaders,
+      redirectChain,
+      environment: {
+        nodeVersion: process.version,
+        platform: process.platform,
+        arch: os.arch(),
+        chromiumPath: config.chromiumPath,
+        chromiumExists: fs.existsSync(config.chromiumPath),
+        browserVersion,
+        proxyConfigured: Boolean(config.proxyUrl),
+        caCertificates: checkRussianCaCerts(),
+        zenPlugins: zenStatus || null,
+      },
+      fingerprint: {
+        userAgentUsed,
+        webdriverFlag,
+        locale: 'ru-RU',
+        timezoneId: 'Europe/Moscow',
+        viewport: { width: 1366, height: 900 },
+        headless: config.headless,
+      },
+      stats: {
+        accountsFound: accountsMap.size,
+        operationsFound: rawOperations.length,
+        endpointsCaptured: capturedEndpoints.length,
+        blockedThirdParty,
+        networkRequestsRecorded: networkTrace.length,
+      },
+      blockedHosts,
+      endpoints: capturedEndpoints.slice(0, 40),
+      domDiagnostics,
+      consoleMessages: consoleMessages.slice(0, 40),
+      pageErrors: pageErrors.slice(0, 20),
+      networkTrace: networkTrace.slice(0, 150),
+      recentLogs: typeof logger.getRecentLogs === 'function' ? logger.getRecentLogs().slice(0, 60) : [],
+    };
+    writePrivateFile(latestReportPath, JSON.stringify(report, null, 2));
+    return report;
+  };
+
   try {
-    context = await chromium.launchPersistentContext(profileDir, {
+    const launchArgs = [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled',
+      '--disable-background-networking',
+      '--disable-sync',
+      '--metrics-recording-only',
+      '--no-first-run',
+      '--lang=ru-RU',
+    ];
+
+    const contextOptions = {
       executablePath: fs.existsSync(config.chromiumPath) ? config.chromiumPath : undefined,
       headless: config.headless,
       viewport: { width: 1366, height: 900 },
       locale: 'ru-RU',
       timezoneId: 'Europe/Moscow',
-      args: [
-        '--no-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-blink-features=AutomationControlled',
-        '--disable-background-networking',
-        '--disable-sync',
-        '--metrics-recording-only',
-        '--no-first-run',
-      ],
+      extraHTTPHeaders: {
+        'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+      },
+      args: launchArgs,
+    };
+
+    if (config.proxyUrl) {
+      try {
+        const pUrl = new URL(config.proxyUrl);
+        if (['http:', 'https:', 'socks5:'].includes(pUrl.protocol)) {
+          contextOptions.proxy = {
+            server: `${pUrl.protocol}//${pUrl.host}`,
+            username: pUrl.username ? decodeURIComponent(pUrl.username) : undefined,
+            password: pUrl.password ? decodeURIComponent(pUrl.password) : undefined,
+          };
+          logger.info('gpb', `Используется прокси: ${pUrl.protocol}//${pUrl.host}`);
+        }
+      } catch {
+        logger.warn('gpb', 'Некорректный proxy_url — запуск без прокси');
+      }
+    }
+
+    // Получаем реальную версию Chromium, чтобы убрать маркер HeadlessChrome без расхождения версий
+    context = await chromium.launchPersistentContext(profileDir, contextOptions);
+    browserVersion = context.browser()?.version() || '';
+    const chromeMajor = browserVersion.split('.')[0] || '131';
+    userAgentUsed = `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
+
+    // Скрываем признаки автоматизации до выполнения скриптов банка
+    await context.addInitScript(() => {
+      try {
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+        Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] });
+        if (!window.chrome) {
+          window.chrome = { runtime: {} };
+        }
+      } catch {
+        // ignore
+      }
     });
 
     page = context.pages()[0] || (await context.newPage());
     page.setDefaultTimeout(25000);
 
-    // Жёсткий сетевой экран: пропускаем только Газпромбанк, блокируем трекеры и 3-и лица
+    // Переопределяем User-Agent на уровне CDP, чтобы убрать HeadlessChrome из заголовков
+    try {
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Network.setUserAgentOverride', {
+        userAgent: userAgentUsed,
+        acceptLanguage: 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+        platform: 'Linux x86_64',
+      });
+    } catch {
+      // ignore if CDP override unsupported
+    }
+
+    page.on('console', (msg) => {
+      if (consoleMessages.length < 60 && ['error', 'warning'].includes(msg.type())) {
+        consoleMessages.push({
+          type: msg.type(),
+          text: logger.redact(msg.text()).slice(0, 300),
+        });
+      }
+    });
+
+    page.on('pageerror', (err) => {
+      if (pageErrors.length < 30) {
+        pageErrors.push(logger.redact(err.message).slice(0, 300));
+      }
+    });
+
+    page.on('requestfailed', (req) => {
+      if (networkTrace.length < 150) {
+        let host = '';
+        try {
+          host = new URL(req.url()).hostname;
+        } catch {
+          host = 'unknown';
+        }
+        networkTrace.push({
+          method: req.method(),
+          status: 0,
+          host,
+          url: sanitizeUrlForDebug(req.url()),
+          resourceType: req.resourceType(),
+          blocked: false,
+          error: req.failure()?.errorText || 'failed',
+        });
+      }
+    });
+
+    // Жёсткий сетевой экран: пропускаем только Газпромбанк, но логируем заблокированные хосты для отладки
     await page.route('**/*', (route) => {
-      const reqUrl = route.request().url();
+      const req = route.request();
+      const reqUrl = req.url();
       if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || reqUrl.startsWith('about:')) {
         return route.continue();
       }
+      let parsed = null;
       try {
-        const parsed = new URL(reqUrl);
-        if (parsed.protocol === 'https:' && GPB_ALLOWED_HOST.test(parsed.hostname)) {
-          return route.continue();
-        }
+        parsed = new URL(reqUrl);
       } catch {
-        // fall through to abort
+        parsed = null;
+      }
+      if (parsed && parsed.protocol === 'https:' && GPB_ALLOWED_HOST.test(parsed.hostname)) {
+        return route.continue();
       }
       blockedThirdParty += 1;
+      const host = parsed?.hostname || 'invalid-url';
+      blockedHosts[host] = (blockedHosts[host] || 0) + 1;
+      if (networkTrace.length < 150) {
+        networkTrace.push({
+          method: req.method(),
+          status: 0,
+          host,
+          url: sanitizeUrlForDebug(reqUrl),
+          resourceType: req.resourceType(),
+          blocked: true,
+        });
+      }
       return route.abort('blockedbyclient');
     });
 
-    // Перехват JSON-ответов API банка (без логирования cookie, токенов, телефонов и полных PAN)
+    // Перехват JSON-ответов API банка и запись обезличенной сетевой трассы
     page.on('response', async (response) => {
       try {
-        const parsedUrl = new URL(response.url());
-        if (!GPB_ALLOWED_HOST.test(parsedUrl.hostname)) return;
+        const resUrl = response.url();
+        let parsedUrl;
+        try {
+          parsedUrl = new URL(resUrl);
+        } catch {
+          return;
+        }
 
-        const contentType = response.headers()['content-type'] || '';
-        if (!contentType.includes('application/json')) return;
+        const ct = response.headers()['content-type'] || '';
+        if (networkTrace.length < 150) {
+          networkTrace.push({
+            method: response.request().method(),
+            status: response.status(),
+            host: parsedUrl.hostname,
+            url: sanitizeUrlForDebug(resUrl),
+            resourceType: response.request().resourceType(),
+            contentType: ct.split(';')[0].slice(0, 60),
+            blocked: false,
+          });
+        }
+
+        if (!GPB_ALLOWED_HOST.test(parsedUrl.hostname)) return;
+        if (!ct.includes('application/json')) return;
         if (response.status() < 200 || response.status() >= 300) return;
 
         const json = await response.json().catch(() => null);
@@ -126,21 +451,66 @@ export async function runGpbPlaywright({
       }
     });
 
-    logger.info('gpb', 'Открытие веб-кабинета Газпромбанка (с блокировкой 3-х лиц)...');
-    await page.goto(GPB_ENTRY_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
-    await page.waitForTimeout(3500);
+    logger.info('gpb', `Открытие ${entryUrl} (маскировка HeadlessChrome + блокировка 3-х лиц)...`);
+    let navRes = null;
+    try {
+      navRes = await page.goto(entryUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    } catch (navErr) {
+      if (/ERR_CERT|SSL|TLS|CERTIFICATE/i.test(navErr.message)) {
+        diagnosis = 'TLS_ERROR';
+        throw new Error(`GPB_TLS_ERROR: ошибка проверки сертификата РФ (${navErr.message})`);
+      }
+      diagnosis = 'NAVIGATION_ERROR';
+      throw navErr;
+    }
 
-    const bodySnippet = await page.textContent('body').catch(() => '');
-    if (/капча|captcha|подозрительная активность|доступ ограничен/i.test(bodySnippet || '')) {
+    if (navRes) {
+      mainNavStatus = navRes.status();
+      mainNavHeaders = sanitizeHeaders(navRes.headers());
+      let r = navRes.request();
+      while (r) {
+        redirectChain.unshift(sanitizeUrlForDebug(r.url()));
+        r = r.redirectedFrom();
+      }
+    }
+
+    await page.waitForTimeout(3500);
+    webdriverFlag = await page.evaluate(() => navigator.webdriver).catch(() => null);
+    await captureDomDiagnostics();
+
+    const bodyText = domDiagnostics?.textPreview || '';
+    const txMatch = bodyText.match(/Transaction\s*ID\s*:\s*([A-Za-z0-9\-]{8,64})/i);
+    if (txMatch) {
+      transactionId = txMatch[1];
+    }
+
+    // Детект WAF / HTTP 403 / блокировки по IP или отпечатку браузера
+    if (
+      mainNavStatus === 403 ||
+      (/forbidden|access denied|request rejected/i.test(bodyText) && bodyText.length < 400)
+    ) {
+      diagnosis = 'WAF_FORBIDDEN';
+      await saveScreenshot('waf_forbidden');
+      const hint = transactionId ? ` Transaction ID: ${transactionId}.` : '';
+      fatalError = `HTTP ${mainNavStatus || 403} Forbidden — WAF/антифрод Газпромбанка отклонил запрос (возможна блокировка headless-браузера, зарубежного IP/VPN или хостинг-провайдера).${hint} Скачайте отчёт в блоке «Отладка».`;
+      logger.error('gpb', fatalError);
+      throw new Error(`GPB_WAF_FORBIDDEN:${fatalError}`);
+    }
+
+    if (/капча|captcha|подозрительная активность|доступ ограничен/i.test(bodyText)) {
+      diagnosis = 'ANTIFRAUD_CAPTCHA';
       await saveScreenshot('antifraud');
+      fatalError = 'Обнаружена капча или проверка антифрода Газпромбанка.';
       throw new Error('GPB_ANTIFRAUD_CHALLENGE');
     }
 
     // Проверка на необходимость входа (номер телефона)
     const phoneInput = page.locator('input[type="tel"], input[name*="phone"]').first();
     if (await phoneInput.isVisible().catch(() => false)) {
+      diagnosis = 'LOGIN_REQUIRED';
       await saveScreenshot('login_phone');
       if (!interactive) {
+        fatalError = 'Сессия не авторизована — нажмите «Подключить / Проверить вход» для ввода телефона и OTP.';
         throw new Error('GPB_SESSION_EXPIRED_USE_WEB_UI');
       }
       const phone = await otpQueue.requestInput({
@@ -170,6 +540,7 @@ export async function runGpbPlaywright({
       )
       .first();
     if (await otpInput.isVisible().catch(() => false)) {
+      diagnosis = 'OTP_REQUIRED';
       await saveScreenshot('otp_required');
       const code = await otpQueue.requestInput({
         source: 'gazprombank',
@@ -182,15 +553,12 @@ export async function runGpbPlaywright({
       await saveScreenshot('after_otp');
     }
 
-    // Проходим на главную со списком всех карт/счетов (чтобы собрать полный каталог продуктов)
     await page.waitForTimeout(2500);
 
-    // Если API-ответ не отдал список продуктов, пробуем аккуратный DOM-сбор карточек продуктов
     if (accountsMap.size === 0) {
       await scrapeProductsDomFallback(page, accountsMap, config);
     }
 
-    // Переходим в историю операций и мягко скроллим для догрузки страниц
     const historyLink = page
       .locator('a:has-text("История"), button:has-text("История"), a[href*="history"]')
       .first();
@@ -212,20 +580,26 @@ export async function runGpbPlaywright({
       rawOperations.push(...domOps);
     }
 
+    await captureDomDiagnostics();
     await saveScreenshot(dumpOnly ? 'dump' : 'complete');
 
     const discoveredAccounts = [...accountsMap.values()];
+    diagnosis =
+      discoveredAccounts.length > 0 || rawOperations.length > 0 ? 'OK' : 'NO_DATA_EXTRACTED';
 
     let dumpFile = null;
     if (dumpOnly) {
       dumpFile = path.join(config.debugDir, 'gpb_structure_latest.json');
-      fs.writeFileSync(
+      writePrivateFile(
         dumpFile,
         JSON.stringify(
           {
             capturedAt: new Date().toISOString(),
-            url: page.url().split('?')[0],
+            url: sanitizeUrlForDebug(page.url()),
+            mainNavStatus,
+            diagnosis,
             blockedThirdPartyRequests: blockedThirdParty,
+            blockedHosts,
             endpoints: capturedEndpoints,
             accountsFound: discoveredAccounts.map((a) => ({
               bankAccountId: a.bankAccountId,
@@ -240,26 +614,33 @@ export async function runGpbPlaywright({
           },
           null,
           2
-        ),
-        { mode: 0o600 }
+        )
       );
     }
 
     logger.info(
       'gpb',
-      `Сессия завершена: обнаружено счетов/карт=${discoveredAccounts.length}, операций=${rawOperations.length}, заблокировано 3-х лиц=${blockedThirdParty}`
+      `Сессия завершена: статус=${mainNavStatus ?? '?'}, диагноз=${diagnosis}, счетов/карт=${discoveredAccounts.length}, операций=${rawOperations.length}, заблокировано 3-х лиц=${blockedThirdParty}`
     );
 
     return {
       source: 'gazprombank',
       transport: usedDomFallback ? 'playwright-dom' : 'playwright-json',
+      diagnosis,
+      mainNavStatus,
       accounts: discoveredAccounts,
       transactions: rawOperations,
       endpoints: capturedEndpoints,
       blockedThirdParty,
       dumpFile,
     };
+  } catch (err) {
+    fatalError = fatalError || err.message;
+    await saveScreenshot('error');
+    await captureDomDiagnostics();
+    throw err;
   } finally {
+    writeDebugReport();
     if (context) {
       await context.close().catch(() => {});
     }
@@ -269,10 +650,16 @@ export async function runGpbPlaywright({
 export function clearGpbSession(config, logger) {
   const profileDir = path.join(config.profilesDir, 'gazprombank');
   const zenFile = path.join(config.zenStorageDir, 'gazprombank.json');
-  const shotFile = path.join(config.debugDir, 'gpb_latest.png');
-  const dumpFile = path.join(config.debugDir, 'gpb_structure_latest.json');
+  const targets = [
+    profileDir,
+    zenFile,
+    path.join(config.debugDir, 'gpb_latest.png'),
+    path.join(config.debugDir, 'gpb_structure_latest.json'),
+    path.join(config.debugDir, 'report_latest.json'),
+    path.join(config.debugDir, 'gpb_dom_latest.html'),
+  ];
 
-  for (const target of [profileDir, zenFile, shotFile, dumpFile]) {
+  for (const target of targets) {
     if (fs.existsSync(target)) {
       fs.rmSync(target, { recursive: true, force: true });
     }
@@ -283,7 +670,7 @@ export function clearGpbSession(config, logger) {
   } catch {
     // ignore
   }
-  logger.info('gpb', 'Сессия, профиль Chromium и локальные скриншоты Газпромбанка удалены');
+  logger.info('gpb', 'Сессия, профиль Chromium и локальные отладочные файлы удалены');
 }
 
 function detectProductKind(rawName, rawType) {
@@ -440,7 +827,6 @@ function matchAccountForOperation(node, accountsMap, config) {
         return acc;
       }
     }
-    // Если продукт встретился впервые внутри операции — регистрируем его в общем каталоге!
     const { kind, accountRole, defaultPrefix } = detectProductKind(hintName, node.accountType || '');
     const currency = String(node.currency || config.accountCurrency || 'RUB').toUpperCase();
     const bankName = formatUniqueDisplayName(
@@ -517,7 +903,6 @@ function extractOperationsFromPayload(payload, outList, accountsMap, config) {
       ).trim();
       const matchedAcc = matchAccountForOperation(node, accountsMap, config);
 
-      // Если банк прислал ссылку на счёт-контрагент (при переводе между своими картами/счетами)
       const cpAccRaw = node.counterpartyAccountId || node.recipientAccountId || node.targetProductId || '';
       const cpLast4 =
         extractLast4({ maskedNumber: node.recipientMaskedNumber || node.toAccount || node.fromAccount || '' }) ||
@@ -630,7 +1015,6 @@ async function scrapeDomFallback(page, accountsMap, config) {
     const amount = Number(cleanedNum);
     if (!Number.isFinite(amount) || amount === 0) continue;
 
-    // Пробуем сопоставить строку с любым обнаруженным счётом/картой по last4
     let targetAcc = defaultAcc;
     for (const acc of accountsMap.values()) {
       if (acc.last4 && row.includes(acc.last4)) {

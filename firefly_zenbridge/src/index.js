@@ -13,13 +13,23 @@ async function main() {
   let config = loadConfig();
   let vault = null;
 
-  const getSecrets = () => [config.fireflyToken, vault?.get('firefly_token')].filter(Boolean);
+  const getSecrets = () =>
+    [
+      config.fireflyToken,
+      vault?.get('firefly_token'),
+      config.proxyUrl,
+      vault?.get('proxy_url'),
+    ].filter(Boolean);
   const logger = createLogger(config.logLevel, getSecrets);
 
   vault = new LocalVault({ dataDir: config.dataDir, logger });
   const vaultToken = vault.get('firefly_token');
   if (vaultToken) {
     config.fireflyToken = vaultToken;
+  }
+  const vaultProxy = vault.get('proxy_url');
+  if (vaultProxy) {
+    config.proxyUrl = vaultProxy;
   }
 
   logger.info('boot', 'Запуск автономного Firefly ZenBridge (без Gemini API и Telegram)');
@@ -55,6 +65,10 @@ async function main() {
     const savedToken = vault.get('firefly_token');
     if (savedToken) {
       updated.fireflyToken = savedToken;
+    }
+    const savedProxy = vault.get('proxy_url');
+    if (savedProxy) {
+      updated.proxyUrl = savedProxy;
     }
     Object.assign(config, updated);
     firefly.baseUrl = config.fireflyUrl;

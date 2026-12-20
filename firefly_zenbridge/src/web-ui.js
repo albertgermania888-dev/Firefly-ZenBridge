@@ -113,6 +113,27 @@ export function renderAddonWebUi() {
     .check input { width: auto; margin: 0; accent-color: var(--accent); }
     .security-list { margin: 0; padding-left: 18px; font-size: 12px; color: #334155; }
     .security-list li { margin-bottom: 6px; }
+    .btn-link {
+      display: inline-flex; align-items: center; gap: 6px;
+      border: 1px solid var(--line); background: #fff; color: var(--ink);
+      border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 500;
+      text-decoration: none; white-space: nowrap;
+    }
+    .btn-link:hover { background: #f8fafc; }
+    .btn-link.disabled { opacity: 0.45; pointer-events: none; }
+    .diag-box {
+      margin: 12px 0 14px; padding: 14px; border-radius: 10px;
+      border: 1px solid var(--line); background: #f8fafc; font-size: 12px;
+    }
+    .diag-box.err { border-color: #fecaca; background: var(--err-bg); }
+    .diag-box.warn { border-color: #fde68a; background: var(--warn-bg); }
+    .diag-grid {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 14px;
+    }
+    @media (max-width: 720px) { .diag-grid { grid-template-columns: 1fr 1fr; } }
+    .diag-item-label { font-size: 11px; color: var(--muted); }
+    .diag-item-val { margin-top: 2px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-word; }
+    .diag-err { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(15, 23, 42, 0.08); color: var(--err); font-size: 12px; }
   </style>
 </head>
 <body>
@@ -196,6 +217,21 @@ export function renderAddonWebUi() {
             Firefly III Personal Access Token (оставьте пустым, чтобы сохранить текущий)
             <input id="cfg-ff-token" type="password" autocomplete="new-password" placeholder="Сохраняется в зашифрованном vault.enc" />
           </label>
+          <label>
+            URL входа Газпромбанка
+            <select id="cfg-gpb-url">
+              <option value="https://online.gpb.ru/">https://online.gpb.ru/ (основной)</option>
+              <option value="https://ib.online.gpb.ru/">https://ib.online.gpb.ru/ (альтернативный)</option>
+            </select>
+          </label>
+          <label>
+            Прокси для ГПБ (опционально, если сервер вне РФ: http:// или socks5://)
+            <input id="cfg-proxy" type="password" autocomplete="new-password" placeholder="Сохраняется в зашифрованном vault.enc" />
+          </label>
+          <div class="check" id="cfg-proxy-clear-wrap" style="display:none;margin-top:-6px;">
+            <input id="cfg-proxy-clear" type="checkbox" />
+            <span>Очистить сохранённый прокси</span>
+          </div>
           <div class="two">
             <label>
               Расписание cron
@@ -227,7 +263,7 @@ export function renderAddonWebUi() {
           </div>
           <div class="check">
             <input id="cfg-zen" type="checkbox" />
-            <span>Пробовать ZenPlugins перед Playwright</span>
+            <span>Пробовать ZenPlugins перед Playwright (если появится плагин ГПБ)</span>
           </div>
           <button class="primary" type="submit">Сохранить настройки</button>
         </form>
@@ -270,11 +306,55 @@ export function renderAddonWebUi() {
     </section>
 
     <section class="card" style="margin-top:20px;">
-      <h2>Периметр безопасности и логи</h2>
+      <div class="between">
+        <div>
+          <h2>Отладка и выгрузка диагностики</h2>
+          <p class="hint" style="margin-bottom:0;">
+            Файлы автоматически очищаются от паролей, cookies, заголовков авторизации, тел &lt;script&gt;, значений &lt;input&gt;, телефонов и номеров карт.
+          </p>
+        </div>
+        <div class="row">
+          <a id="dl-report" class="btn-link disabled" href="#" download="gpb-debug-report.json">Скачать отчёт (.json)</a>
+          <a id="dl-html" class="btn-link disabled" href="#" download="gpb-dom-sanitized.html">Скачать HTML (.html)</a>
+          <a id="dl-shot" class="btn-link disabled" href="#" download="gpb-screenshot.png">Скачать скриншот (.png)</a>
+          <a id="dl-logs" class="btn-link" href="#" download="zenbridge-logs.txt">Скачать логи (.txt)</a>
+        </div>
+      </div>
+
+      <div id="diag-box" class="diag-box">
+        <div class="diag-grid">
+          <div>
+            <div class="diag-item-label">Диагноз последней попытки</div>
+            <div class="diag-item-val" id="diag-status">Нет данных</div>
+          </div>
+          <div>
+            <div class="diag-item-label">HTTP-статус входа</div>
+            <div class="diag-item-val" id="diag-http">—</div>
+          </div>
+          <div>
+            <div class="diag-item-label">WAF Transaction ID</div>
+            <div class="diag-item-val" id="diag-txid">—</div>
+          </div>
+          <div>
+            <div class="diag-item-label">Сертификаты НУЦ РФ</div>
+            <div class="diag-item-val" id="diag-ca">—</div>
+          </div>
+          <div>
+            <div class="diag-item-label">ZenPlugins (gazprombank)</div>
+            <div class="diag-item-val" id="diag-zen">—</div>
+          </div>
+          <div>
+            <div class="diag-item-label">Заблокированные хосты</div>
+            <div class="diag-item-val" id="diag-blocked">0</div>
+          </div>
+        </div>
+        <div id="diag-err" class="diag-err" style="display:none;"></div>
+      </div>
+
       <ul class="security-list">
         <li>Без Gemini API, Telegram и внешних облаков — данные ходят только между сервером, Газпромбанком и Firefly III.</li>
         <li>В Chromium блокируются все запросы вне *.gpb.ru и *.gazprombank.ru.</li>
-        <li>Полные номера карт не сохраняются (только последние 4 цифры для сопоставления переводов).</li>
+        <li>В репозитории zenmoney/ZenPlugins (master) отсутствует каталог src/plugins/gazprombank, поэтому для входа используется Playwright.</li>
       </ul>
       <div class="logs" id="logs">Загрузка логов...</div>
     </section>
@@ -438,12 +518,97 @@ export function renderAddonWebUi() {
       document.getElementById('cfg-ff-token').placeholder = c.firefly_token_saved
         ? 'Токен сохранён в vault.enc (оставьте пустым)'
         : 'Вставьте Personal Access Token Firefly III';
+      document.getElementById('cfg-gpb-url').value = c.gpb_entry_url || 'https://online.gpb.ru/';
+      document.getElementById('cfg-proxy').value = '';
+      document.getElementById('cfg-proxy').placeholder = c.proxy_url_saved
+        ? 'Прокси сохранён в vault.enc (оставьте пустым)'
+        : 'http://user:pass@host:port или socks5://host:port';
+      document.getElementById('cfg-proxy-clear').checked = false;
+      document.getElementById('cfg-proxy-clear-wrap').style.display = c.proxy_url_saved ? 'flex' : 'none';
       document.getElementById('cfg-cron').value = c.cron_schedule || '15 */4 * * *';
       document.getElementById('cfg-days').value = c.lookback_days || 14;
       document.getElementById('cfg-otp-timeout').value = c.otp_timeout_seconds || 180;
       document.getElementById('cfg-log').value = c.log_level || 'info';
       document.getElementById('cfg-zen').checked = Boolean(c.enable_zenplugins);
       document.getElementById('cfg-auto-acc').checked = c.auto_create_discovered_accounts !== false;
+    };
+
+    const setDlLink = (id, enabled, apiPath) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.href = apiUrl(apiPath);
+      if (enabled) {
+        el.classList.remove('disabled');
+      } else {
+        el.classList.add('disabled');
+      }
+    };
+
+    const loadDebugSummary = async () => {
+      try {
+        const d = await req('/api/debug/summary');
+        setDlLink('dl-report', d.hasReport, '/api/debug/report');
+        setDlLink('dl-html', d.hasHtml, '/api/debug/html');
+        setDlLink('dl-shot', d.hasScreenshot, '/api/debug/screenshot');
+        setDlLink('dl-logs', true, '/api/debug/logs');
+
+        const s = d.summary;
+        const box = document.getElementById('diag-box');
+        const errEl = document.getElementById('diag-err');
+        const zen = d.zenStatus;
+        document.getElementById('diag-zen').textContent = !zen
+          ? '—'
+          : zen.gazprombankPluginFound
+          ? 'Найден (' + zen.matchedDir + ')'
+          : zen.repoPresent
+          ? 'Отсутствует (папок: ' + zen.pluginsCount + ')'
+          : (zen.enabled ? 'Не клонирован' : 'Выключен');
+
+        if (!s) {
+          box.className = 'diag-box';
+          document.getElementById('diag-status').textContent = 'Нет отчёта (запустите вход или диагностику)';
+          document.getElementById('diag-http').textContent = '—';
+          document.getElementById('diag-txid').textContent = '—';
+          document.getElementById('diag-ca').textContent = '—';
+          document.getElementById('diag-blocked').textContent = '0';
+          if (d.lastError) {
+            errEl.textContent = d.lastError;
+            errEl.style.display = 'block';
+          } else {
+            errEl.style.display = 'none';
+          }
+          return;
+        }
+
+        const isErr = ['WAF_FORBIDDEN', 'TLS_ERROR', 'NAVIGATION_ERROR', 'ANTIFRAUD_CAPTCHA'].includes(s.diagnosis);
+        const isWarn = s.diagnosis === 'NO_DATA_EXTRACTED';
+        box.className = 'diag-box' + (isErr ? ' err' : (isWarn ? ' warn' : ''));
+        document.getElementById('diag-status').textContent = s.diagnosis || 'UNKNOWN';
+        document.getElementById('diag-http').textContent = s.mainNavStatus != null ? String(s.mainNavStatus) : '—';
+        document.getElementById('diag-txid').textContent = s.wafTransactionId || '—';
+
+        const ca = s.caCertificates;
+        if (ca) {
+          const ok = ca.russianRootCa?.exists && ca.russianSubCa?.exists;
+          document.getElementById('diag-ca').textContent = ok ? 'Root + Sub OK' : 'Не найдены';
+        } else {
+          document.getElementById('diag-ca').textContent = '—';
+        }
+
+        const blockedNames = Object.keys(s.blockedHosts || {});
+        document.getElementById('diag-blocked').textContent =
+          (s.stats?.blockedThirdParty || 0) + (blockedNames.length ? ' (' + blockedNames.slice(0, 3).join(', ') + ')' : '');
+
+        const msg = s.fatalError || d.lastError || '';
+        if (msg) {
+          errEl.textContent = msg;
+          errEl.style.display = 'block';
+        } else {
+          errEl.style.display = 'none';
+        }
+      } catch {
+        // ignore transient refresh errors
+      }
     };
 
     const loadLogs = async () => {
@@ -461,6 +626,7 @@ export function renderAddonWebUi() {
     document.getElementById('btn-refresh').onclick = () => {
       loadStatus();
       loadAccounts().catch(() => {});
+      loadDebugSummary();
       loadLogs();
     };
 
@@ -548,6 +714,9 @@ export function renderAddonWebUi() {
         await req('/api/config', 'POST', {
           firefly_url: document.getElementById('cfg-ff-url').value.trim(),
           firefly_token: document.getElementById('cfg-ff-token').value.trim(),
+          gpb_entry_url: document.getElementById('cfg-gpb-url').value,
+          proxy_url: document.getElementById('cfg-proxy').value.trim(),
+          clear_proxy: document.getElementById('cfg-proxy-clear').checked,
           cron_schedule: document.getElementById('cfg-cron').value.trim(),
           lookback_days: Number(document.getElementById('cfg-days').value),
           otp_timeout_seconds: Number(document.getElementById('cfg-otp-timeout').value),
@@ -558,14 +727,16 @@ export function renderAddonWebUi() {
         showMsg('Настройки сохранены локально. Секреты зашифрованы в /data/vault.enc.');
         await loadConfig();
         await loadStatus();
+        await loadDebugSummary();
       } catch (e) { showMsg(e.message, true); }
     };
 
     loadConfig().catch(() => {});
     loadAccounts().catch(() => {});
     loadStatus();
+    loadDebugSummary();
     loadLogs();
-    setInterval(() => { loadStatus(); loadLogs(); }, 3500);
+    setInterval(() => { loadStatus(); loadDebugSummary(); loadLogs(); }, 3500);
   </script>
 </body>
 </html>`;

@@ -150,6 +150,11 @@ export function loadConfig() {
     ),
     zenPluginsBranch: String(pick('zenplugins_branch', 'ZENPLUGINS_BRANCH', 'master')),
 
+    gpbEntryUrl: String(
+      pick('gpb_entry_url', 'GPB_ENTRY_URL', 'https://online.gpb.ru/')
+    ).trim(),
+    proxyUrl: String(pick('proxy_url', 'PROXY_URL', '')).trim(),
+
     // Пользовательский выбор и переименование всех обнаруженных карт/счетов банка
     accountMappings: sanitizeAccountMappings(localOpts.account_mappings),
     autoCreateDiscoveredAccounts: parseBool(
@@ -236,6 +241,7 @@ export function saveLocalConfig(config, patch) {
     'auto_create_discovered_accounts',
     'account_currency',
     'account_mappings',
+    'gpb_entry_url',
   ];
   const current = readJsonFile(config.localConfigPath, {});
   for (const key of allowedKeys) {

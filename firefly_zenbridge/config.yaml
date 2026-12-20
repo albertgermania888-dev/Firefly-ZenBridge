@@ -1,5 +1,5 @@
 name: Firefly ZenBridge
-version: "2.1.0"
+version: "2.2.0"
 slug: firefly_zenbridge
 description: >-
   Полностью автономный локальный мост между всеми картами и счетами Газпромбанка
@@ -36,6 +36,8 @@ options:
   account_currency: "RUB"
   headless: true
   extra_ca_pem_path: ""
+  gpb_entry_url: "https://online.gpb.ru/"
+  proxy_url: ""
 schema:
   firefly_url: url
   firefly_token: password
@@ -51,6 +53,8 @@ schema:
   account_currency: str
   headless: bool
   extra_ca_pem_path: str?
+  gpb_entry_url: str?
+  proxy_url: password?
 environment:
   NODE_ENV: production
   INGRESS_PORT: "8099"

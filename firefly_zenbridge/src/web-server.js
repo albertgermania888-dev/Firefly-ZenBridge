@@ -20,6 +20,42 @@ const INGRESS_ALLOWED_IPS = new Set([
   '::ffff:172.30.32.2',
 ]);
 
+const GPB_ENTRY_URL_RE = /^https:\/\/([a-z0-9-]+\.)?(gpb\.ru|gazprombank\.ru)(\/|$)/i;
+
+function isValidGpbEntryUrl(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  if (!GPB_ENTRY_URL_RE.test(raw.trim())) return false;
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === 'https:' && /(?:^|\.)(?:gpb\.ru|gazprombank\.ru)$/i.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isValidProxyUrl(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  try {
+    const u = new URL(raw.trim());
+    return ['http:', 'https:', 'socks5:'].includes(u.protocol) && Boolean(u.host);
+  } catch {
+    return false;
+  }
+}
+
+function sendAttachment(res, filePath, filename, contentType) {
+  if (!fs.existsSync(filePath)) {
+    sendJson(res, 404, { error: `Файл ${filename} ещё не создан` });
+    return;
+  }
+  res.writeHead(200, {
+    ...SECURITY_HEADERS,
+    'Content-Type': contentType,
+    'Content-Disposition': `attachment; filename="${filename}"`,
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
 function readJsonBody(req, maxBytes = 128 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -64,6 +100,9 @@ export function startAddonWebServer({
 }) {
   const html = renderAddonWebUi();
   const shotPath = path.join(config.debugDir, 'gpb_latest.png');
+  const reportPath = path.join(config.debugDir, 'report_latest.json');
+  const htmlDumpPath = path.join(config.debugDir, 'gpb_dom_latest.html');
+  const structurePath = path.join(config.debugDir, 'gpb_structure_latest.json');
 
   const server = http.createServer(async (req, res) => {
     const remoteIp = req.socket?.remoteAddress || '';
@@ -147,10 +186,86 @@ export function startAddonWebServer({
       return;
     }
 
+    if (req.method === 'GET' && pathname === '/api/debug/summary') {
+      let report = null;
+      if (fs.existsSync(reportPath)) {
+        try {
+          report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+        } catch {
+          report = null;
+        }
+      }
+      const state = syncEngine.loadState();
+      const zenStatus =
+        typeof syncEngine.zenRuntime?.inspectRepo === 'function'
+          ? syncEngine.zenRuntime.inspectRepo('gazprombank')
+          : null;
+      sendJson(res, 200, {
+        hasReport: fs.existsSync(reportPath),
+        hasHtml: fs.existsSync(htmlDumpPath),
+        hasScreenshot: fs.existsSync(shotPath),
+        hasStructureDump: fs.existsSync(structurePath),
+        zenStatus,
+        lastError: state.sources?.gazprombank?.error || null,
+        summary: report
+          ? {
+              generatedAt: report.generatedAt,
+              mode: report.mode,
+              diagnosis: report.diagnosis,
+              fatalError: report.fatalError,
+              wafTransactionId: report.wafTransactionId,
+              entryUrl: report.entryUrl,
+              finalUrl: report.finalUrl,
+              mainNavStatus: report.mainNavStatus,
+              browserVersion: report.environment?.browserVersion || '',
+              proxyConfigured: Boolean(report.environment?.proxyConfigured),
+              caCertificates: report.environment?.caCertificates || null,
+              webdriverFlag: report.fingerprint?.webdriverFlag ?? null,
+              stats: report.stats || null,
+              blockedHosts: report.blockedHosts || {},
+              inputsCount: report.domDiagnostics?.inputsCount ?? 0,
+              pageTitle: report.domDiagnostics?.title || '',
+            }
+          : null,
+      });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/debug/report') {
+      sendAttachment(res, reportPath, 'gpb-debug-report.json', 'application/json; charset=utf-8');
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/debug/html') {
+      sendAttachment(res, htmlDumpPath, 'gpb-dom-sanitized.html', 'text/html; charset=utf-8');
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/debug/screenshot') {
+      sendAttachment(res, shotPath, 'gpb-screenshot.png', 'image/png');
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/debug/logs') {
+      const lines = logger
+        .getRecentLogs()
+        .map((l) => `[${l.ts}] [${l.level.toUpperCase()}] [${l.scope}] ${l.message}`)
+        .join('\n');
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="zenbridge-logs.txt"',
+      });
+      res.end(lines || 'Событий пока нет.\n');
+      return;
+    }
+
     if (req.method === 'GET' && pathname === '/api/config') {
       sendJson(res, 200, {
         firefly_url: config.fireflyUrl,
         firefly_token_saved: Boolean(config.fireflyToken || vault.has('firefly_token')),
+        gpb_entry_url: config.gpbEntryUrl || 'https://online.gpb.ru/',
+        proxy_url_saved: Boolean(config.proxyUrl || vault.has('proxy_url')),
         cron_schedule: config.cronSchedule,
         lookback_days: config.lookbackDays,
         otp_timeout_seconds: config.otpTimeoutSeconds,
@@ -168,11 +283,31 @@ export function startAddonWebServer({
           sendJson(res, 400, { error: 'Некорректный URL Firefly III (ожидается http:// или https://)' });
           return;
         }
+        if (body.gpb_entry_url && !isValidGpbEntryUrl(body.gpb_entry_url)) {
+          sendJson(res, 400, {
+            error: 'URL входа ГПБ должен начинаться с https:// и относиться к *.gpb.ru или *.gazprombank.ru',
+          });
+          return;
+        }
+        if (body.proxy_url && String(body.proxy_url).trim() && !isValidProxyUrl(body.proxy_url)) {
+          sendJson(res, 400, {
+            error: 'Некорректный прокси (ожидается http://, https:// или socks5://)',
+          });
+          return;
+        }
         if (body.firefly_token && String(body.firefly_token).trim()) {
           vault.set('firefly_token', String(body.firefly_token).trim());
         }
+        if (body.clear_proxy) {
+          vault.set('proxy_url', '');
+        } else if (body.proxy_url && String(body.proxy_url).trim()) {
+          vault.set('proxy_url', String(body.proxy_url).trim());
+        }
         saveLocalConfig(config, {
           firefly_url: body.firefly_url ? String(body.firefly_url).trim().replace(/\/+$/, '') : '',
+          gpb_entry_url: body.gpb_entry_url
+            ? String(body.gpb_entry_url).trim()
+            : config.gpbEntryUrl || 'https://online.gpb.ru/',
           cron_schedule: String(body.cron_schedule || '15 */4 * * *').trim(),
           lookback_days: Math.min(365, Math.max(1, Number(body.lookback_days) || 14)),
           otp_timeout_seconds: Math.min(900, Math.max(30, Number(body.otp_timeout_seconds) || 180)),
