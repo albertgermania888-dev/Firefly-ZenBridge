@@ -13,6 +13,13 @@ import {
   keepWarmGpbSessionAlive,
   runGpbPlaywright,
 } from './parsers/gpb-playwright.js';
+import {
+  getGpbMobileStatus,
+  probeGpbMobileProtocol,
+  resetGpbMobileSession,
+  runGpbMobileConnect,
+  runGpbMobileSync,
+} from './gpb-mobile/index.js';
 
 export function buildExternalId({
   source,
@@ -95,6 +102,51 @@ export class SyncEngine {
 
   getSessionInfo() {
     return getGpbSessionInfo(this.config);
+  }
+
+  getMobileStatus() {
+    return getGpbMobileStatus({ vault: this.vault, logger: this.logger });
+  }
+
+  async probeMobile() {
+    if (this.running) {
+      return { skipped: true, reason: 'Операция уже выполняется' };
+    }
+    this.running = true;
+    this.lastRunMode = 'mobile_probe';
+    try {
+      return await probeGpbMobileProtocol({
+        config: this.config,
+        vault: this.vault,
+        logger: this.logger,
+      });
+    } finally {
+      this.running = false;
+      this.lastRunMode = null;
+    }
+  }
+
+  async connectMobile() {
+    if (this.running) {
+      return { skipped: true, reason: 'Операция уже выполняется' };
+    }
+    this.running = true;
+    this.lastRunMode = 'mobile_connect';
+    try {
+      return await runGpbMobileConnect({
+        config: this.config,
+        vault: this.vault,
+        otpQueue: this.otpQueue,
+        logger: this.logger,
+      });
+    } finally {
+      this.running = false;
+      this.lastRunMode = null;
+    }
+  }
+
+  resetMobile({ resetDeviceId = false } = {}) {
+    resetGpbMobileSession({ vault: this.vault, logger: this.logger, resetDeviceId });
   }
 
   getOperationsPreview() {
@@ -461,6 +513,28 @@ export class SyncEngine {
   }
 
   async fetchGpb({ interactive = false, dumpOnly = false }) {
+    if (!interactive && this.config.gpbTransportMode === 'mobile_api') {
+      try {
+        const mobileRes = await runGpbMobileSync({
+          config: this.config,
+          vault: this.vault,
+          logger: this.logger,
+        });
+        if (mobileRes.diagnosis !== 'LOGIN_REQUIRED' && mobileRes.accounts?.length > 0) {
+          return mobileRes;
+        }
+        this.logger.warn(
+          'sync',
+          `Мобильный API вернул ${mobileRes.diagnosis} — выполняется переход на Playwright`
+        );
+      } catch (err) {
+        this.logger.warn(
+          'sync',
+          `Мобильный API недоступен (${err.message}), переход на Playwright fallback`
+        );
+      }
+    }
+
     let zenStatus = this.zenRuntime.inspectRepo('gazprombank');
     if (!dumpOnly && !interactive && this.config.enableZenPlugins) {
       try {

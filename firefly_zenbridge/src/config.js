@@ -156,6 +156,11 @@ export function loadConfig() {
     gpbEntryUrl: String(
       pick('gpb_entry_url', 'GPB_ENTRY_URL', 'https://online.gpb.ru/')
     ).trim(),
+    gpbTransportMode: ['playwright', 'mobile_api'].includes(
+      String(pick('gpb_transport_mode', 'GPB_TRANSPORT_MODE', 'playwright')).toLowerCase()
+    )
+      ? String(pick('gpb_transport_mode', 'GPB_TRANSPORT_MODE', 'playwright')).toLowerCase()
+      : 'playwright',
     proxyUrl: String(pick('proxy_url', 'PROXY_URL', '')).trim(),
 
     // Пользовательский выбор и переименование всех обнаруженных карт/счетов банка
@@ -315,6 +320,7 @@ export function saveLocalConfig(config, patch) {
     'account_currency',
     'account_mappings',
     'gpb_entry_url',
+    'gpb_transport_mode',
   ];
   const current = readJsonFile(config.localConfigPath, {});
   for (const key of allowedKeys) {

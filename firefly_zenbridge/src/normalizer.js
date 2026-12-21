@@ -139,6 +139,15 @@ function findCounterpartyOwnAccount(tx, accountAliases) {
  * @param {Array<string>} params.ownedAccounts - имена всех своих счетов в Firefly III
  * @param {Array<{bankAccountId?: string, bankName?: string, fireflyName: string, last4?: string}>} [params.accountAliases]
  */
+export function normalizeCurrencyCode(raw, fallback = 'RUB') {
+  const code = String(raw || '').trim().toUpperCase().replace(/[^A-Z]/g, '');
+  if (!code) return fallback;
+  if (code === 'RUR' || code === 'RUB') return 'RUB';
+  return code.slice(0, 3) || fallback;
+}
+
+const IGNORED_OPERATION_STATES = new Set(['cancel', 'cancelled', 'canceled', 'failed', 'error', 'declined']);
+
 export function normalizeTransactionsLocally({
   rawTransactions,
   ownedAccounts = [],
@@ -149,7 +158,34 @@ export function normalizeTransactionsLocally({
       operations: [],
       transferMatchesCount: 0,
       singleLegTransfersCount: 0,
+      skippedCancelledCount: 0,
       notes: ['Пакет операций пуст'],
+    };
+  }
+
+  let skippedCancelledCount = 0;
+  const activeTransactions = [];
+  for (const tx of rawTransactions) {
+    if (!tx || typeof tx !== 'object') continue;
+    const rawState = String(tx.stateCode || tx.state?.code || '').trim().toLowerCase();
+    if (rawState && IGNORED_OPERATION_STATES.has(rawState)) {
+      skippedCancelledCount += 1;
+      continue;
+    }
+    activeTransactions.push({
+      ...tx,
+      currency: normalizeCurrencyCode(tx.currency, 'RUB'),
+      stateCode: rawState,
+    });
+  }
+
+  if (activeTransactions.length === 0) {
+    return {
+      operations: [],
+      transferMatchesCount: 0,
+      singleLegTransfersCount: 0,
+      skippedCancelledCount,
+      notes: [`Нет активных операций (пропущено отменённых/ошибочных: ${skippedCancelledCount})`],
     };
   }
 
@@ -174,7 +210,7 @@ export function normalizeTransactionsLocally({
     )
   );
 
-  const sorted = [...rawTransactions].sort((a, b) => {
+  const sorted = [...activeTransactions].sort((a, b) => {
     const cmp = String(a.date || '').localeCompare(String(b.date || ''));
     if (cmp !== 0) return cmp;
     // При совпадении времени списание должно идти раньше зачисления
@@ -313,7 +349,11 @@ export function normalizeTransactionsLocally({
       destinationAccount: isIncome ? tx.account : tx.payee || cleaned,
       isInternalTransfer: false,
       mergedFromIds: [tx.externalId || txKey],
-      tags: ['local-rules', tx.source || 'gazprombank'],
+      tags: [
+        'local-rules',
+        tx.source || 'gazprombank',
+        ...(tx.stateCode === 'hold' ? ['pending-hold'] : []),
+      ],
       rationale: 'Локальные правила категоризации (без внешних API)',
     });
   }
@@ -322,8 +362,9 @@ export function normalizeTransactionsLocally({
     operations,
     transferMatchesCount,
     singleLegTransfersCount,
+    skippedCancelledCount,
     notes: [
-      `Обработано локально · попарно склеено: ${transferMatchesCount}, по описанию/номеру счёта: ${singleLegTransfersCount}`,
+      `Обработано локально · попарно склеено: ${transferMatchesCount}, по описанию/номеру счёта: ${singleLegTransfersCount}${skippedCancelledCount > 0 ? `, пропущено отменённых: ${skippedCancelledCount}` : ''}`,
     ],
   };
 }

@@ -311,8 +311,39 @@ async function captureAndPersistSession(context, page, config, logger) {
       }
     }
 
-    if (gpbCookies.length === 0 && Object.keys(origins).length === 0) {
+    const currentLsCount = Object.values(origins).reduce(
+      (sum, o) => sum + Object.keys(o?.localStorage || {}).length,
+      0
+    );
+    const currentSsCount = Object.values(origins).reduce(
+      (sum, o) => sum + Object.keys(o?.sessionStorage || {}).length,
+      0
+    );
+
+    let effectiveOrigins = origins;
+    let preservedPrevOrigins = false;
+    if (currentLsCount === 0 && currentSsCount === 0) {
+      const prev = loadEncryptedGpbSession(config, null);
+      const prevOrigins = prev?.origins && typeof prev.origins === 'object' ? prev.origins : {};
+      const prevLsCount = Object.values(prevOrigins).reduce(
+        (sum, o) => sum + Object.keys(o?.localStorage || {}).length,
+        0
+      );
+      if (prevLsCount > 0) {
+        effectiveOrigins = prevOrigins;
+        preservedPrevOrigins = true;
+      }
+    }
+
+    if (gpbCookies.length === 0 && Object.keys(effectiveOrigins).length === 0) {
       return false;
+    }
+
+    if (preservedPrevOrigins) {
+      logger?.debug(
+        'gpb',
+        'Сохранены предыдущие localStorage/sessionStorage (текущая страница без токенов storage)'
+      );
     }
 
     return saveEncryptedGpbSession(
@@ -320,7 +351,7 @@ async function captureAndPersistSession(context, page, config, logger) {
       {
         savedAt: new Date().toISOString(),
         cookies: gpbCookies,
-        origins,
+        origins: effectiveOrigins,
       },
       logger
     );
@@ -3105,14 +3136,88 @@ export async function collectPerProductHistoryViaFilter({
       })
       .catch(() => {});
 
+  const cleanupAllFilterAttrs = () =>
+    page
+      .evaluate(() => {
+        for (const el of document.querySelectorAll(
+          '[data-zb-filter-cb], [data-zb-filter-row], [data-zb-filter-show], [data-zb-filter-reset], [data-zb-filter-trigger]'
+        )) {
+          el.removeAttribute('data-zb-filter-cb');
+          el.removeAttribute('data-zb-filter-row');
+          el.removeAttribute('data-zb-filter-show');
+          el.removeAttribute('data-zb-filter-reset');
+          el.removeAttribute('data-zb-filter-trigger');
+        }
+      })
+      .catch(() => {});
+
   try {
-    const filterBtn = page
-      .locator('button:has-text("Карты и счета"), [role="button"]:has-text("Карты и счета")')
-      .first();
-    if (!(await filterBtn.isVisible().catch(() => false))) {
+    // Находим и маркируем кнопку фильтра «Карты и счета» один раз:
+    // после выбора продукта её текст меняется на название карты/счёта, поэтому
+    // при повторном открытии ищем по data-zb-filter-trigger или по соседству с «Тип операции» / периодом.
+    const resolveFilterTrigger = async () => {
+      const tagged = await page
+        .evaluate(() => {
+          const isVis = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const prev = document.querySelector('[data-zb-filter-trigger="1"]');
+          if (prev && isVis(prev)) {
+            return { found: true, mode: 'marker' };
+          }
+          const buttons = [...document.querySelectorAll('button, [role="button"]')].filter(isVis);
+          const byText = buttons.find((b) =>
+            /карты\s+и\s+сч[её]та/i.test((b.textContent || '').replace(/\s+/g, ' ').trim())
+          );
+          if (byText) {
+            byText.setAttribute('data-zb-filter-trigger', '1');
+            return { found: true, mode: 'label' };
+          }
+          // Fallback: после выбора продукта текст кнопки заменился — ищем кнопку в той же панели
+          // фильтров, слева от кнопки периода или кнопки «Тип операции».
+          const anchor = buttons.find((b) => {
+            const t = (b.textContent || '').replace(/\s+/g, ' ').trim();
+            return /^тип операции$/i.test(t) || /\d{1,2}\s+[а-яё]+\s*[—–-]\s*\d{1,2}\s+[а-яё]+/i.test(t);
+          });
+          if (anchor) {
+            const anchorRect = anchor.getBoundingClientRect();
+            const candidates = buttons.filter((b) => {
+              if (b === anchor) return false;
+              const r = b.getBoundingClientRect();
+              const sameRow = Math.abs(r.top - anchorRect.top) <= 28;
+              const toLeft = r.left < anchorRect.left;
+              const txt = (b.textContent || '').replace(/\s+/g, ' ').trim();
+              if (!sameRow || !toLeft) return false;
+              if (txt.length < 3 || txt.length > 90) return false;
+              if (/^тип операции$/i.test(txt)) return false;
+              if (/^\d{1,2}\s+[а-яё]+\s*[—–-]\s*\d{1,2}/i.test(txt)) return false;
+              return true;
+            });
+            // Берём ближайшую справа от иконки фильтров (самую широкую или ближайшую к anchor слева)
+            if (candidates.length > 0) {
+              candidates.sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
+              const pick = candidates.find((el) => {
+                const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                return !/^\d{1,2}\s+[а-яё]+/i.test(t);
+              }) || candidates[0];
+              pick.setAttribute('data-zb-filter-trigger', '1');
+              return { found: true, mode: 'toolbar_neighbor' };
+            }
+          }
+          return { found: false, mode: null };
+        })
+        .catch(() => ({ found: false, mode: null }));
+      return tagged;
+    };
+
+    const initialTrigger = await resolveFilterTrigger();
+    if (!initialTrigger.found) {
       return;
     }
     stats.dropdownFound = true;
+    stats.filterTriggerModes = { initial: initialTrigger.mode, reopenFallbacks: 0 };
 
     // Универсальный поиск активной панели фильтра без привязки к обфусцированным классам styled-components:
     // поднимаемся от точной кнопки «Показать»/«Применить»/«Готово» (НЕ «Показать все») до наименьшего
@@ -3265,13 +3370,21 @@ export async function collectPerProductHistoryViaFilter({
           options: [],
         }));
 
-    const openAndInspect = async () => {
+    const openAndInspect = async (isReopen = false) => {
       let info = await inspectAndTagDropdown();
       if (info.containerFound && info.checkboxCount > 0) {
         return info;
       }
-      await filterBtn.click({ timeout: 5000 }).catch(() => {});
-      const deadline = Date.now() + 2600;
+      const trg = await resolveFilterTrigger();
+      if (!trg.found) {
+        return info;
+      }
+      if (isReopen && trg.mode === 'toolbar_neighbor' && stats.filterTriggerModes) {
+        stats.filterTriggerModes.reopenFallbacks += 1;
+      }
+      const triggerLoc = page.locator('[data-zb-filter-trigger="1"]').first();
+      await triggerLoc.click({ timeout: 5000 }).catch(() => {});
+      const deadline = Date.now() + 2800;
       while (Date.now() < deadline) {
         await page.waitForTimeout(250);
         info = await inspectAndTagDropdown();
@@ -3282,7 +3395,7 @@ export async function collectPerProductHistoryViaFilter({
       return info;
     };
 
-    const initialInfo = await openAndInspect();
+    const initialInfo = await openAndInspect(false);
     stats.filterContainerFound = initialInfo.containerFound;
     stats.filterContainerTag = initialInfo.containerTag;
     stats.filterCheckboxCount = initialInfo.checkboxCount;
@@ -3298,35 +3411,118 @@ export async function collectPerProductHistoryViaFilter({
       return;
     }
 
+    const normFilterText = (str) =>
+      String(str || '')
+        .toLowerCase()
+        .replace(/ё/g, 'е')
+        .replace(/•+\s*\d{4}/g, ' ')
+        .replace(/\(\s*[a-z]{3}\s*\)/gi, ' ')
+        .replace(/\(\s*\d+\s*\)\s*$/g, ' ')
+        .replace(/[^a-zа-я0-9]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const FILLER_TOKENS = new Set([
+      'карта',
+      'карты',
+      'счет',
+      'счета',
+      'дебетовая',
+      'кредитная',
+      'цифровая',
+      'накопительный',
+      'вклад',
+      'текущий',
+      'основной',
+      'руб',
+      'rub',
+      'rur',
+      'usd',
+      'eur',
+      'гпб',
+      'газпромбанк',
+      'мир',
+      'mir',
+      'visa',
+      'mastercard',
+    ]);
+
     const matchOption = (acc, opts) => {
       const last4 = String(acc.last4 || '').trim();
-      const cleanName = String(acc.bankName || '')
-        .replace(/•+\s*\d{4}/g, '')
-        .replace(/\([A-Z]{3}\)/g, '')
-        .replace(/\(\d+\)\s*$/, '')
-        .trim()
-        .toLowerCase();
-      if (last4 && (acc.kind === 'card' || acc.kind === 'credit')) {
-        const hit = opts.find((opt) => opt.text.includes(last4));
+      const isCard = acc.kind === 'card' || acc.kind === 'credit';
+      const cleanName = normFilterText(acc.bankName || acc.fireflyName || '');
+
+      if (last4 && isCard) {
+        const last4Re = new RegExp(`(?:^|\\D)${last4}(?:\\D|$)`);
+        const hit = opts.find((opt) => last4Re.test(opt.text));
         if (hit) return { opt: hit, matchedBy: 'last4' };
       }
+
       if (cleanName.length >= 4) {
-        const hit = opts.find((opt) => opt.text.toLowerCase().includes(cleanName));
+        const hit = opts.find((opt) => normFilterText(opt.text).includes(cleanName));
         if (hit) return { opt: hit, matchedBy: 'name' };
       }
+
+      // Нечёткое сопоставление по значимым словам (помогает, если в фильтре сокращено «Накопительный счёт» / «Накопительный»)
+      const allTokens = cleanName.split(' ').filter((t) => t.length >= 3);
+      const distinctTokens = allTokens.filter((t) => !FILLER_TOKENS.has(t));
+      const searchTokens = distinctTokens.length > 0 ? distinctTokens : allTokens;
+
+      if (searchTokens.length > 0) {
+        let bestOpt = null;
+        let bestScore = 0;
+        let tied = false;
+
+        for (const opt of opts) {
+          const optNorm = normFilterText(opt.text);
+          if (!optNorm) continue;
+          // Не путаем карты с накопительными счетами при текстовом поиске
+          if (!isCard && /\*{1,}|•{2,}/.test(opt.text)) continue;
+          let matched = 0;
+          for (const tok of searchTokens) {
+            if (optNorm.includes(tok)) matched += 1;
+          }
+          if (matched === 0) continue;
+          const ratio = matched / searchTokens.length;
+          if (ratio < 0.6 && matched < 2) continue;
+          const score = matched * 10 + ratio;
+          if (score > bestScore + 0.01) {
+            bestScore = score;
+            bestOpt = opt;
+            tied = false;
+          } else if (Math.abs(score - bestScore) <= 0.01) {
+            tied = true;
+          }
+        }
+        if (bestOpt && !tied) {
+          return { opt: bestOpt, matchedBy: 'tokens' };
+        }
+      }
+
       return { opt: null, matchedBy: null };
     };
 
     const matchedPairs = [];
     const usedOptionIdx = new Set();
+    const matchedByCounts = { last4: 0, name: 0, tokens: 0 };
+    const unmatchedKinds = [];
     for (const acc of accounts) {
       const { opt, matchedBy } = matchOption(acc, initialInfo.options);
       if (opt && !usedOptionIdx.has(opt.idx)) {
         usedOptionIdx.add(opt.idx);
         matchedPairs.push({ acc, optionText: opt.text, matchedBy });
+        if (matchedBy) matchedByCounts[matchedBy] = (matchedByCounts[matchedBy] || 0) + 1;
+      } else {
+        unmatchedKinds.push(acc.kind || 'unknown');
       }
     }
     stats.matched = matchedPairs.length;
+    stats.filterMatchSummary = {
+      matchedCount: matchedPairs.length,
+      unmatchedCount: unmatchedKinds.length,
+      unmatchedKinds,
+      matchedByCounts,
+    };
 
     if (matchedPairs.length === 0) {
       if (typeof saveFilterScreenshot === 'function') {
@@ -3401,7 +3597,7 @@ export async function collectPerProductHistoryViaFilter({
         skipReason: null,
       };
 
-      const curInfo = await openAndInspect();
+      const curInfo = await openAndInspect(stats.attempted > 1);
       if (!curInfo.containerFound || curInfo.checkboxCount === 0) {
         stepTrace.skipReason = 'dropdown_closed';
         stepTrace.elapsedMs = Date.now() - stepStart;
@@ -3490,6 +3686,7 @@ export async function collectPerProductHistoryViaFilter({
   } finally {
     setActiveAccount(null);
     await cleanupAttrs();
+    await cleanupAllFilterAttrs();
     stats.filterElapsedMs = Date.now() - startedAt;
   }
 }

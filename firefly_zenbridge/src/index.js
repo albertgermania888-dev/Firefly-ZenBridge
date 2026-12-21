@@ -19,6 +19,12 @@ async function main() {
       vault?.get('firefly_token'),
       config.proxyUrl,
       vault?.get('proxy_url'),
+      vault?.get('gpb_access_code'),
+      vault?.get('gpb_mobile_device_id'),
+      vault?.get('gpb_mobile_access_token'),
+      vault?.get('gpb_mobile_refresh_token'),
+      vault?.get('gpb_mobile_gd1'),
+      vault?.get('gpb_mobile_se2'),
     ].filter(Boolean);
   const logger = createLogger(config.logLevel, getSecrets);
 

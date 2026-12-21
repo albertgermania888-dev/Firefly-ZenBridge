@@ -26,6 +26,18 @@ firefly_zenbridge/
     ├── sync-engine.js           # Оркестрация «ГПБ Карта» ↔ «ГПБ Накопительный»
     ├── web-server.js            # Защищённый HTTP-сервер Ingress (CSP, CSRF, IP-фильтр)
     ├── web-ui.js                # Полностью офлайн веб-страница подключения и настроек
+    ├── gpb-mobile/              # Модульный клиент подтверждённого мобильного API ГПБ (эксперимент)
+    │   ├── index.js             # Оркестрация probe / connect / sync и очищенный отчёт
+    │   ├── client.js            # Строго allowlisted HTTPS-клиент с нулевой утечкой PII
+    │   ├── auth.js              # Подтверждённые шаги Passport 5–10 + заглушки OAuth/refresh
+    │   ├── storage.js           # Хранение deviceId/токенов в AES-256-GCM vault.enc
+    │   ├── models.js            # Константы, RUR→RUB, статусы и buildSafeSchemaShape
+    │   ├── cards.js             # v2/client/card/list (включая status: 'warning')
+    │   ├── accounts.js          # v2/client/account/list
+    │   ├── deposits.js          # v2/client/deposit/list
+    │   ├── credits.js           # v2/client/credit/list
+    │   ├── operations.js        # v1/client/operation/list с extIds и пагинацией
+    │   └── converter.js         # Приведение к формату ZenBridge / normalizer.js
     └── parsers/
         └── gpb-playwright.js    # Chromium с блокировкой 3-х лиц, JSON API и DOM fallback
 ```
@@ -70,7 +82,12 @@ docker compose up -d --build
    - Последние до **50 операций** отображаются прямо на веб-странице аддона в блоке предпросмотра (**только в оперативной памяти**, на диск не сохраняются). Запись в Firefly III выполняется после нажатия **«Сохранить счета»** и **«Синхронизировать ГПБ»**.
    - Период загрузки ограничивается настройкой **`lookback_days`** (по умолчанию **14 дней**, диапазон `1–365`). Стандартный экран истории ГПБ по умолчанию загружает около **1 месяца**.
    - В `gpb-debug-report.json` сохраняется `schemaSamples` и обезличенный `extractStats` (`accountsSourceBreakdown`, `cardsKeptStates`/`cardsSkippedStates`, расширенный `perProductHistory` с `apiStoppedEarlyReason`, `filterContainerFound`, `filterCheckboxCount`, `filterClickedCount`, `filterCheckedVerifiedCount`, `filterShowBtnClicked`, `filterApiResponsesReceived`, `filterOpsAttributedDelta`, `filterPerProduct` — строго без номеров карт, имён и балансов). Данные последнего успешного сеанса сохраняются в `/data/debug/report_last_ok.json`.
-8. Переводы между **любыми** отмеченными картами и счетами (карта ↔ накопительный, карта ↔ вклад, карта ↔ карта, погашение кредитной карты) автоматически учитываются как единый `transfer` — как при наличии обеих встречных операций в окне 48 ч, так и при односторонней операции с упоминанием `*XXXX` / названия счёта.
+8. **Что добавлено в v2.10.0 (оба варианта параллельно + расширенная безопасная диагностика)**:
+   - **Вариант 1 (Playwright, режим по умолчанию)**: исправлено повторное открытие DOM-фильтра после выбора первого продукта (`data-zb-filter-trigger` + поиск соседней кнопки рядом с «Тип операции»/периодом вместо жёсткого текста «Карты и счета»); добавлено нечёткое сопоставление по значимым словам с обезличенным `filterMatchSummary`; защита `captureAndPersistSession` от перезаписи непустых `localStorage`/`sessionStorage` пустым снимком.
+   - **Вариант 2 (`src/gpb-mobile/*`, экспериментальный)**: добавлен модульный HTTP-клиент по подтверждённым контрактам (`card/list` с `status: 'warning'`, `account/list`, `deposit/list`, `credit/list`, `v1/client/operation/list` с `extIds: [extId]` и пагинацией `pageSize=40`), хранением токенов в `/data/vault.enc` (`AES-256-GCM`) и автоматическим fallback на Playwright. В настройках появился переключатель **`Режим синхронизации ГПБ`**, а в блоке отладки — кнопки **`Тест мобильного API`**, **`Вход мобильного API (тест)`**, **`Сбросить токены мобильного API`** и выгрузка **`gpb-mobile-debug-report.json`** (только типы, длины, HTTP-статусы и имена заголовков — без секретов, карт, сумм и ФИО).
+   - **Граница безопасности Group-IB**: проприетарные компоненты Group-IB (в т.ч. из Android-приложения ZenMoney) **не извлекаются, не встраиваются и не подделываются**; клиент использует только легитимные HTTP-контракты и опциональный hook `mobileSdkDataProvider`.
+   - **Нормализация и логгер**: добавлена нормализация `RUR → RUB`, пропуск `cancel`/`failed`, тег `pending-hold` для `hold` и расширенная автомаскировка заголовков/полей (`gd1`, `se2`, `authId`, `tokenId`, `cfids`, `gssc`, `GPB-mobileSdkData`, `GPB-deviceId`, `GPB-requestId`, `extOperationId`, `boutrnno`, `accNum`, `maskNum`, `phoneNumber`, `accessToken`, `refreshToken`).
+9. Переводы между **любыми** отмеченными картами и счетами (карта ↔ накопительный, карта ↔ вклад, карта ↔ карта, погашение кредитной карты) автоматически учитываются как единый `transfer` — как при наличии обеих встречных операций в окне 48 ч, так и при односторонней операции с упоминанием `*XXXX` / названия счёта.
 
 ## 3. Защита данных и автономность
 
