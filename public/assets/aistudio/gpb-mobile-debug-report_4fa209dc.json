@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-21T13:18:09.007Z",
+  "startedAt": "2026-12-21T13:18:08.800Z",
+  "mode": "mobile_connect",
+  "diagnosis": "WAF_OR_ANTIFRAUD_REQUIRED",
+  "stage": "confirm_otp_init",
+  "mobileSdkProviderConfigured": false,
+  "tokenState": {
+    "hasDeviceId": true,
+    "hasAccessToken": false,
+    "hasRefreshToken": false,
+    "hasGd1": false,
+    "hasSe2": false,
+    "accessTokenValid": false,
+    "accessExpiresInSec": 0,
+    "lastAuthAt": null,
+    "lastRefreshAt": null
+  },
+  "reason": "Не получен authId на шаге инициализации SMS-проверки.",
+  "trace": [
+    {
+      "ts": "2026-12-21T13:18:08.909Z",
+      "step": "auth_5_confirm_ip",
+      "host": "auth.online.gpb.ru",
+      "path": "/passport/gpb/authenticate",
+      "queryKeys": [
+        "authIndexType",
+        "authIndexValue",
+        "realm"
+      ],
+      "method": "POST",
+      "httpStatus": 200,
+      "elapsedMs": 107,
+      "hasMobileSdkData": false,
+      "reqHeaderNames": [
+        "accept",
+        "client_version",
+        "content-type",
+        "gpb-deviceid",
+        "gpb-requestid",
+        "user-agent"
+      ],
+      "resHeaderNames": [
+        "accept-encoding",
+        "access-control-allow-credentials",
+        "access-control-allow-headers",
+        "access-control-expose-headers",
+        "cache-control",
+        "connection",
+        "content-api-version",
+        "content-security-policy",
+        "content-type",
+        "date",
+        "end-time",
+        "end-time-max",
+        "expires",
+        "gpb-requestid",
+        "permissions-policy",
+        "pragma",
+        "referrer-policy",
+        "set-cookie",
+        "set-cookie",
+        "set-cookie",
+        "set-cookie",
+        "strict-transport-security",
+        "transfer-encoding",
+        "vary",
+        "x-content-security-policy",
+        "x-content-type-options",
+        "x-frame-options",
+        "x-webkit-csp",
+        "x-xss-protection"
+      ],
+      "resHeaderFlags": {
+        "access-control-allow-headers": "authId,Accept,User-Agent,Referer,X-Requested-With,Cache-Control,Content-Type,Range,GPB-requestId,GPB-traceId,GPB-guid,GPB-auth-phone,GPB-auth-operation,Authorization,x-csrftoken,Access-Control-Allow-Origin,gpb-auth-load,GPB-auth-text,gpb-de",
+        "content-type": "application/json;charset=utf-8",
+        "end-time": "present[len=10]",
+        "end-time-max": "present[len=10]",
+        "gpb-requestid": "present[len=36]",
+        "set-cookie": "present[len=152]"
+      },
+      "cookiesCaptured": 3,
+      "resContentType": "application/json;charset=utf-8",
+      "resBodyLen": 312,
+      "resIsJson": true,
+      "gpbStatus": "success",
+      "stage": null,
+      "warningsCount": 0,
+      "errorCode": null,
+      "wafSuspected": false,
+      "bodyShape": {
+        "status": "string[7]",
+        "data": {
+          "realm": "string[10]",
+          "successUrl": "string[17]",
+          "tokenId": "REDACTED_STR[106]",
+          "logoutUrl": "string[63]"
+        },
+        "actualTimestamp": "number"
+      }
+    },
+    {
+      "ts": "2026-12-21T13:18:09.006Z",
+      "step": "auth_6_otp_init",
+      "host": "auth.online.gpb.ru",
+      "path": "/passport/gpb/authenticate",
+      "queryKeys": [
+        "authIndexType",
+        "authIndexValue",
+        "realm"
+      ],
+      "method": "POST",
+      "httpStatus": 403,
+      "elapsedMs": 94,
+      "hasMobileSdkData": false,
+      "reqHeaderNames": [
+        "accept",
+        "authorization",
+        "client_version",
+        "content-type",
+        "cookie",
+        "gpb-deviceid",
+        "gpb-requestid",
+        "user-agent"
+      ],
+      "resHeaderNames": [
+        "connection",
+        "content-encoding",
+        "content-type",
+        "date",
+        "transfer-encoding",
+        "vary",
+        "x-content-type-options",
+        "x-frame-options",
+        "x-xss-protection"
+      ],
+      "resHeaderFlags": {
+        "content-type": "text/html"
+      },
+      "cookiesCaptured": 0,
+      "resContentType": "text/html",
+      "resBodyLen": 146,
+      "resIsJson": false,
+      "gpbStatus": null,
+      "stage": null,
+      "warningsCount": 0,
+      "errorCode": null,
+      "wafSuspected": true,
+      "bodyShape": null
+    }
+  ]
+}

@@ -271,7 +271,7 @@ export function renderAddonWebUi() {
             Режим синхронизации ГПБ
             <select id="cfg-transport">
               <option value="playwright">Playwright (стабильный, по умолчанию)</option>
-              <option value="mobile_api">Мобильный API (экспериментальный, с fallback на Playwright)</option>
+              <option value="mobile_api">Мобильный API (диагностика; шаг 6 требует Group-IB SDK, fallback → Playwright)</option>
             </select>
           </label>
           <label>

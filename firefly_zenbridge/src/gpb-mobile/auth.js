@@ -62,12 +62,20 @@ export async function runMobilePassportAuthFlow({ client, storage, otpQueue, log
 
   const otpAuthId = step6.headers?.get('authid') || step6.headers?.get('authId') || '';
   if (!step6.ok || !otpAuthId) {
+    const blockedByAntiFraud =
+      step6.status === 403 && step6.wafSuspected && !client.mobileSdkDataProvider;
     return {
       ok: false,
       stage: 'confirm_otp_init',
-      diagnosis: step6.wafSuspected ? 'WAF_OR_ANTIFRAUD_REQUIRED' : 'OTP_INIT_FAILED',
+      diagnosis: blockedByAntiFraud
+        ? 'ANTIFRAUD_SDK_REQUIRED'
+        : step6.wafSuspected
+        ? 'WAF_OR_ANTIFRAUD_REQUIRED'
+        : 'OTP_INIT_FAILED',
       httpStatus: step6.status,
-      reason: 'Не получен authId на шаге инициализации SMS-проверки.',
+      reason: blockedByAntiFraud
+        ? 'Подтверждено вживую: шаг 5 (confirm_ip) проходит (HTTP 200), но шаг 6 (confirm_otp_dbo) возвращает HTTP 403 HTML/WAF без телеметрии Group-IB GPB-mobileSdkData. Используйте режим Playwright — он легитимно выполняет официальный скрипт антифрода банка.'
+        : 'Не получен authId на шаге инициализации SMS-проверки.',
     };
   }
 
