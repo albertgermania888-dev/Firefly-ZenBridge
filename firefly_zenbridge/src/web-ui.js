@@ -268,12 +268,21 @@ export function renderAddonWebUi() {
             </select>
           </label>
           <label>
-            Режим синхронизации ГПБ
-            <select id="cfg-transport">
-              <option value="playwright">Playwright (стабильный, по умолчанию)</option>
-              <option value="mobile_api">Мобильный API (диагностика; шаг 6 требует Group-IB SDK, fallback → Playwright)</option>
-            </select>
+            Телефон ГПБ (опционально — для автовхода, шифруется в vault.enc)
+            <input id="cfg-gpb-phone" type="tel" autocomplete="off" placeholder="+79XXXXXXXXX" />
           </label>
+          <div class="check" id="cfg-gpb-phone-clear-wrap" style="display:none;margin-top:-6px;">
+            <input id="cfg-gpb-phone-clear" type="checkbox" />
+            <span>Очистить сохранённый телефон</span>
+          </div>
+          <label>
+            Пароль ГПБ (опционально — для автовхода, шифруется в vault.enc)
+            <input id="cfg-gpb-password" type="password" autocomplete="new-password" placeholder="Сохраняется в зашифрованном vault.enc" />
+          </label>
+          <div class="check" id="cfg-gpb-password-clear-wrap" style="display:none;margin-top:-6px;">
+            <input id="cfg-gpb-password-clear" type="checkbox" />
+            <span>Очистить сохранённый пароль</span>
+          </div>
           <label>
             Код доступа ГПБ (4 цифры, опционально — для автовхода при истечении короткой сессии)
             <input id="cfg-gpb-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="new-password" placeholder="Сохраняется в зашифрованном vault.enc" />
@@ -433,17 +442,10 @@ export function renderAddonWebUi() {
         </div>
         <div class="row">
           <a id="dl-report" class="btn-link disabled" href="#" download="gpb-debug-report.json">Скачать отчёт (.json)</a>
-          <a id="dl-mobile-report" class="btn-link disabled" href="#" download="gpb-mobile-debug-report.json">Мобильный отчёт (.json)</a>
           <a id="dl-html" class="btn-link disabled" href="#" download="gpb-dom-sanitized.html">Скачать HTML (.html)</a>
           <a id="dl-shot" class="btn-link disabled" href="#" download="gpb-screenshot.png">Скачать скриншот (.png)</a>
           <a id="dl-logs" class="btn-link" href="#" download="zenbridge-logs.txt">Скачать логи (.txt)</a>
         </div>
-      </div>
-
-      <div class="row" style="margin-top:12px;">
-        <button id="btn-mobile-probe" type="button">Тест мобильного API</button>
-        <button id="btn-mobile-connect" type="button">Вход мобильного API (тест)</button>
-        <button id="btn-mobile-reset" class="danger" type="button">Сбросить токены мобильного API</button>
       </div>
 
       <div id="diag-box" class="diag-box">
@@ -469,10 +471,6 @@ export function renderAddonWebUi() {
             <div class="diag-item-val" id="diag-zen">—</div>
           </div>
           <div>
-            <div class="diag-item-label">Мобильный API (vault)</div>
-            <div class="diag-item-val" id="diag-mobile">—</div>
-          </div>
-          <div>
             <div class="diag-item-label">Заблокированные хосты</div>
             <div class="diag-item-val" id="diag-blocked">0</div>
           </div>
@@ -481,9 +479,9 @@ export function renderAddonWebUi() {
       </div>
 
       <ul class="security-list">
-        <li>Без Gemini API, Telegram и внешних облаков — данные ходят только между сервером, Газпромбанком и Firefly III.</li>
-        <li>В Chromium блокируются все запросы вне *.gpb.ru и *.gazprombank.ru; мобильный клиент ограничен auth.online.gpb.ru и omni.online.gpb.ru.</li>
-        <li>Антифрод-телеметрия Group-IB (GPB-mobileSdkData) не подделывается и не извлекается из чужих приложений.</li>
+        <li>Без Gemini API и внешних облаков — данные ходят только между сервером, Газпромбанком и Firefly III.</li>
+        <li>В Chromium блокируются все запросы вне *.gpb.ru и *.gazprombank.ru; телефон, пароль и код доступа шифруются в /data/vault.enc.</li>
+        <li>Отчёты диагностики не содержат телефонов, паролей, номеров карт, ФИО и сумм операций.</li>
       </ul>
       <div class="logs" id="logs">Загрузка логов...</div>
     </section>
@@ -837,6 +835,10 @@ export function renderAddonWebUi() {
 
           const tdAcc = document.createElement('td');
           tdAcc.textContent = op.account || '—';
+          if (op.accountAttributed === false) {
+            tdAcc.style.color = '#92400e';
+            tdAcc.style.fontStyle = 'italic';
+          }
 
           const tdCat = document.createElement('td');
           tdCat.textContent = op.category || '—';
@@ -948,8 +950,18 @@ export function renderAddonWebUi() {
         ? 'Токен сохранён в vault.enc (оставьте пустым)'
         : 'Вставьте Personal Access Token Firefly III';
       document.getElementById('cfg-gpb-url').value = c.gpb_entry_url || 'https://online.gpb.ru/';
-      const trEl = document.getElementById('cfg-transport');
-      if (trEl) trEl.value = c.gpb_transport_mode || 'playwright';
+      document.getElementById('cfg-gpb-phone').value = '';
+      document.getElementById('cfg-gpb-phone').placeholder = c.gpb_phone_saved
+        ? 'Телефон сохранён в vault.enc (оставьте пустым)'
+        : '+79XXXXXXXXX (опционально, для автовхода)';
+      document.getElementById('cfg-gpb-phone-clear').checked = false;
+      document.getElementById('cfg-gpb-phone-clear-wrap').style.display = c.gpb_phone_saved ? 'flex' : 'none';
+      document.getElementById('cfg-gpb-password').value = '';
+      document.getElementById('cfg-gpb-password').placeholder = c.gpb_password_saved
+        ? 'Пароль сохранён в vault.enc (оставьте пустым)'
+        : 'Опционально, для автовхода';
+      document.getElementById('cfg-gpb-password-clear').checked = false;
+      document.getElementById('cfg-gpb-password-clear-wrap').style.display = c.gpb_password_saved ? 'flex' : 'none';
       document.getElementById('cfg-gpb-pin').value = '';
       document.getElementById('cfg-gpb-pin').placeholder = c.gpb_access_code_saved
         ? 'Код доступа сохранён в vault.enc (оставьте пустым)'
@@ -985,7 +997,6 @@ export function renderAddonWebUi() {
       try {
         const d = await req('/api/debug/summary');
         setDlLink('dl-report', d.hasReport, '/api/debug/report');
-        setDlLink('dl-mobile-report', d.hasMobileReport, '/api/debug/mobile-report');
         setDlLink('dl-html', d.hasHtml, '/api/debug/html');
         setDlLink('dl-shot', d.hasScreenshot, '/api/debug/screenshot');
         setDlLink('dl-logs', true, '/api/debug/logs');
@@ -1001,20 +1012,6 @@ export function renderAddonWebUi() {
           : zen.repoPresent
           ? 'Отсутствует (папок: ' + zen.pluginsCount + ')'
           : (zen.enabled ? 'Не клонирован' : 'Выключен');
-        const mob = d.mobileStatus;
-        const mobEl = document.getElementById('diag-mobile');
-        if (mobEl) {
-          if (!mob) {
-            mobEl.textContent = '—';
-          } else {
-            const parts = [
-              mob.hasDeviceId ? 'deviceId:OK' : 'deviceId:—',
-              mob.accessTokenValid ? 'access:' + mob.accessExpiresInSec + 'с' : (mob.hasAccessToken ? 'access:истёк' : 'access:—'),
-              mob.hasRefreshToken ? 'refresh:OK' : 'refresh:—',
-            ];
-            mobEl.textContent = parts.join(' · ');
-          }
-        }
 
         if (!s) {
           box.className = 'diag-box';
@@ -1204,31 +1201,6 @@ export function renderAddonWebUi() {
       } catch (e) { showMsg(e.message, true); }
     };
 
-    document.getElementById('btn-mobile-probe').onclick = async () => {
-      try {
-        await req('/api/gpb/mobile/probe', 'POST');
-        showMsg('Запущена диагностика мобильного API (без пароля и SMS). После завершения скачайте «Мобильный отчёт (.json)».');
-        loadStatus();
-      } catch (e) { showMsg(e.message, true); }
-    };
-
-    document.getElementById('btn-mobile-connect').onclick = async () => {
-      try {
-        await req('/api/gpb/mobile/connect', 'POST');
-        showMsg('Запущен тестовый вход через подтверждённые шаги 5–10 мобильного API (ожидайте поле ввода выше).');
-        loadStatus();
-      } catch (e) { showMsg(e.message, true); }
-    };
-
-    document.getElementById('btn-mobile-reset').onclick = async () => {
-      try {
-        await req('/api/gpb/mobile/reset', 'POST');
-        showMsg('Токены мобильного API очищены из /data/vault.enc.');
-        loadStatus();
-        loadDebugSummary();
-      } catch (e) { showMsg(e.message, true); }
-    };
-
     document.getElementById('cfg-form').onsubmit = async (ev) => {
       ev.preventDefault();
       try {
@@ -1236,7 +1208,10 @@ export function renderAddonWebUi() {
           firefly_url: document.getElementById('cfg-ff-url').value.trim(),
           firefly_token: document.getElementById('cfg-ff-token').value.trim(),
           gpb_entry_url: document.getElementById('cfg-gpb-url').value,
-          gpb_transport_mode: document.getElementById('cfg-transport').value,
+          gpb_phone: document.getElementById('cfg-gpb-phone').value.trim(),
+          clear_gpb_phone: document.getElementById('cfg-gpb-phone-clear').checked,
+          gpb_password: document.getElementById('cfg-gpb-password').value,
+          clear_gpb_password: document.getElementById('cfg-gpb-password-clear').checked,
           gpb_access_code: document.getElementById('cfg-gpb-pin').value.trim(),
           clear_gpb_access_code: document.getElementById('cfg-gpb-pin-clear').checked,
           proxy_url: document.getElementById('cfg-proxy').value.trim(),

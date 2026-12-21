@@ -20,11 +20,8 @@ async function main() {
       config.proxyUrl,
       vault?.get('proxy_url'),
       vault?.get('gpb_access_code'),
-      vault?.get('gpb_mobile_device_id'),
-      vault?.get('gpb_mobile_access_token'),
-      vault?.get('gpb_mobile_refresh_token'),
-      vault?.get('gpb_mobile_gd1'),
-      vault?.get('gpb_mobile_se2'),
+      vault?.get('gpb_phone'),
+      vault?.get('gpb_password'),
     ].filter(Boolean);
   const logger = createLogger(config.logLevel, getSecrets);
 

@@ -699,10 +699,16 @@ export async function runGpbPlaywright({
   interactive = false,
   zenStatus = null,
   gpbAccessCode = '',
+  gpbPhone = '',
+  gpbPassword = '',
 }) {
   const validPin = /^\d{4}$/.test(String(gpbAccessCode || '').trim())
     ? String(gpbAccessCode).trim()
     : '';
+  const validPhoneDigits = String(gpbPhone || '').replace(/\D/g, '');
+  const validPhone =
+    validPhoneDigits.length >= 10 && validPhoneDigits.length <= 15 ? String(gpbPhone).trim() : '';
+  const validPassword = String(gpbPassword || '');
   const profileDir = path.join(config.profilesDir, 'gazprombank');
   fs.mkdirSync(profileDir, { recursive: true });
   try {
@@ -773,6 +779,7 @@ export async function runGpbPlaywright({
       reqExtIdsMatchedResponses: 0,
       reqExtIdsMultiFeedResponses: 0,
       reqExtIdsUnmatchedResponses: 0,
+      bankReqDateRange: null,
       routeAttempted: 0,
       routeSucceeded: 0,
       routeSpaHits: 0,
@@ -780,6 +787,8 @@ export async function runGpbPlaywright({
       routeOpsAttributedDelta: 0,
       routeElapsedMs: 0,
       routePerProduct: [],
+      dedupDiagnostics: null,
+      possibleTransferPairsCount: 0,
       dropdownFound: false,
       attempted: 0,
       matched: 0,
@@ -805,6 +814,9 @@ export async function runGpbPlaywright({
     },
   };
   const rawOperations = [];
+  const generalFeedOperations = [];
+  const singleProductOpsByBankAccId = new Map();
+  const singleProductEventByBankAccId = new Map();
   const networkTrace = [];
   const blockedHosts = {};
   const consoleMessages = [];
@@ -1369,6 +1381,11 @@ export async function runGpbPlaywright({
                 : [];
             let matchedSingleExtId = false;
             if (endpointKind === 'operations') {
+              const reqFrom = String(postJson?.data?.filter?.dateFrom || '').slice(0, 10);
+              const reqTo = String(postJson?.data?.filter?.dateTo || '').slice(0, 10);
+              if (/^\d{4}-\d{2}-\d{2}$/.test(reqFrom) && /^\d{4}-\d{2}-\d{2}$/.test(reqTo)) {
+                extractStats.perProductHistory.bankReqDateRange = { from: reqFrom, to: reqTo };
+              }
               if (reqExtIds.length === 1) {
                 const exactBankAccId =
                   bankAccountIdByExtId.get(reqExtIds[0]) ||
@@ -1388,19 +1405,84 @@ export async function runGpbPlaywright({
                 extractStats.perProductHistory.reqExtIdsMultiFeedResponses += 1;
               }
             }
-            const opResult = extractOperationsFromPayload(
-              json,
-              rawOperations,
-              accountsMap,
-              config,
-              resolvedFilterAcc,
-              extractStats
-            );
+            let opResult = { seen: 0, added: 0, upgraded: 0 };
+            if (endpointKind === 'operations' && !respHasError && matchedSingleExtId && resolvedFilterAcc) {
+              const accId = resolvedFilterAcc.bankAccountId;
+              if (!singleProductOpsByBankAccId.has(accId)) {
+                singleProductOpsByBankAccId.set(accId, []);
+              }
+              const bucket = singleProductOpsByBankAccId.get(accId);
+              opResult = extractOperationsFromPayload(
+                json,
+                bucket,
+                accountsMap,
+                config,
+                resolvedFilterAcc,
+                extractStats
+              );
+              // Также обновляем общий список rawOperations (для совместимости)
+              extractOperationsFromPayload(
+                json,
+                rawOperations,
+                accountsMap,
+                config,
+                resolvedFilterAcc,
+                extractStats
+              );
+            } else if (endpointKind === 'operations' && !respHasError && reqExtIds.length > 1) {
+              opResult = extractOperationsFromPayload(
+                json,
+                generalFeedOperations,
+                accountsMap,
+                config,
+                null,
+                extractStats
+              );
+              extractOperationsFromPayload(
+                json,
+                rawOperations,
+                accountsMap,
+                config,
+                null,
+                extractStats
+              );
+            } else if (endpointKind === 'operations' && !respHasError && resolvedFilterAcc && reqExtIds.length === 0) {
+              // Резервный вариант (DOM-фильтр без extIds в теле)
+              const accId = resolvedFilterAcc.bankAccountId;
+              if (!singleProductOpsByBankAccId.has(accId)) {
+                singleProductOpsByBankAccId.set(accId, []);
+              }
+              opResult = extractOperationsFromPayload(
+                json,
+                singleProductOpsByBankAccId.get(accId),
+                accountsMap,
+                config,
+                resolvedFilterAcc,
+                extractStats
+              );
+              extractOperationsFromPayload(
+                json,
+                rawOperations,
+                accountsMap,
+                config,
+                resolvedFilterAcc,
+                extractStats
+              );
+            } else {
+              opResult = extractOperationsFromPayload(
+                json,
+                rawOperations,
+                accountsMap,
+                config,
+                resolvedFilterAcc,
+                extractStats
+              );
+            }
             if (endpointKind === 'operations' && !respHasError) {
               const pagination = json?.data?.pagination;
               lastOpsResponseAt = Date.now();
               opsResponseCount += 1;
-              lastOpsEvent = {
+              const eventObj = {
                 seq: opsResponseCount,
                 at: lastOpsResponseAt,
                 extIdsLen: reqExtIds.length,
@@ -1413,19 +1495,27 @@ export async function runGpbPlaywright({
                   typeof pagination?.isLastPage === 'boolean' ? pagination.isLastPage : null,
                 hasError: false,
               };
+              lastOpsEvent = eventObj;
+              if (matchedSingleExtId && eventObj.matchedBankAccountId) {
+                singleProductEventByBankAccId.set(eventObj.matchedBankAccountId, eventObj);
+              }
             } else if (endpointKind === 'operations' && respHasError) {
-              lastOpsEvent = {
+              const errEv = {
                 seq: opsResponseCount,
                 at: Date.now(),
                 extIdsLen: reqExtIds.length,
                 matchedSingleExtId,
-                matchedBankAccountId: null,
+                matchedBankAccountId: matchedSingleExtId ? resolvedFilterAcc?.bankAccountId || null : null,
                 opsSeen: 0,
                 opsAdded: 0,
                 opsUpgraded: 0,
                 isLastPage: true,
                 hasError: true,
               };
+              lastOpsEvent = errEv;
+              if (matchedSingleExtId && errEv.matchedBankAccountId) {
+                singleProductEventByBankAccId.set(errEv.matchedBankAccountId, errEv);
+              }
             }
           }
         }
@@ -1671,18 +1761,25 @@ export async function runGpbPlaywright({
       try {
         if (kind === 'phone') {
           diagnosis = 'PHONE_REQUIRED';
-          logger.info('gpb', 'Открыт экран входа ГПБ — ожидание номера телефона на веб-странице');
-          const phone = await otpQueue.requestInput({
-            source: 'gazprombank',
-            kind: 'phone',
-            prompt:
-              attempts.phone > 1
-                ? 'Газпромбанк снова просит телефон. Введите номер в формате +79XXXXXXXXX'
-                : 'Введите номер телефона для входа в Газпромбанк (например, +79991234567)',
-          });
-          await fillGpbPhone(page, phone, logger);
-          await clickContinueButton(page);
-          authStepsDone.push('phone');
+          if (validPhone && attempts.phone === 1) {
+            logger.info('gpb', 'Автоматический ввод сохранённого телефона из vault.enc (1 попытка)');
+            await fillGpbPhone(page, validPhone, logger);
+            await clickContinueButton(page);
+            authStepsDone.push('phone_auto');
+          } else {
+            logger.info('gpb', 'Открыт экран входа ГПБ — ожидание номера телефона на веб-странице');
+            const phone = await otpQueue.requestInput({
+              source: 'gazprombank',
+              kind: 'phone',
+              prompt:
+                attempts.phone > 1
+                  ? 'Газпромбанк снова просит телефон. Введите номер в формате +79XXXXXXXXX'
+                  : 'Введите номер телефона для входа в Газпромбанк (например, +79991234567)',
+            });
+            await fillGpbPhone(page, phone, logger);
+            await clickContinueButton(page);
+            authStepsDone.push('phone');
+          }
         } else if (kind === 'otp') {
           diagnosis = 'OTP_REQUIRED';
           logger.info('gpb', 'Газпромбанк запросил SMS/Push-код — ожидание ввода на веб-странице');
@@ -1702,17 +1799,29 @@ export async function runGpbPlaywright({
           authStepsDone.push('otp');
         } else if (kind === 'password') {
           diagnosis = 'PASSWORD_REQUIRED';
-          logger.info('gpb', 'Газпромбанк запросил пароль — ожидание ввода на веб-странице');
-          const pwd = await otpQueue.requestInput({
-            source: 'gazprombank',
-            kind: 'password',
-            prompt: 'Введите пароль к личному кабинету Газпромбанка',
-          });
-          const pwdInput = page.locator('input[type="password"]').first();
-          await pwdInput.click({ timeout: 10000 }).catch(() => {});
-          await pwdInput.fill(pwd);
-          await clickContinueButton(page);
-          authStepsDone.push('password');
+          if (validPassword && attempts.password === 1) {
+            logger.info('gpb', 'Автоматический ввод сохранённого пароля из vault.enc (1 попытка)');
+            const pwdInput = page.locator('input[type="password"]').first();
+            await pwdInput.click({ timeout: 10000 }).catch(() => {});
+            await pwdInput.fill(validPassword);
+            await clickContinueButton(page);
+            authStepsDone.push('password_auto');
+          } else {
+            logger.info('gpb', 'Газпромбанк запросил пароль — ожидание ввода на веб-странице');
+            const pwd = await otpQueue.requestInput({
+              source: 'gazprombank',
+              kind: 'password',
+              prompt:
+                attempts.password > 1
+                  ? 'Сохранённый пароль не принят — введите пароль к ЛК ГПБ вручную'
+                  : 'Введите пароль к личному кабинету Газпромбанка',
+            });
+            const pwdInput = page.locator('input[type="password"]').first();
+            await pwdInput.click({ timeout: 10000 }).catch(() => {});
+            await pwdInput.fill(pwd);
+            await clickContinueButton(page);
+            authStepsDone.push('password');
+          }
         } else if (kind === 'access_code_create') {
           diagnosis = 'ACCESS_CODE_CREATE';
           logger.info('gpb', 'Газпромбанк просит придумать 4-значный код доступа (кнопка пропуска не найдена)');
@@ -1862,11 +1971,13 @@ export async function runGpbPlaywright({
         rawOperations.push(...domOps);
       }
 
+      let reconciledOperations = rawOperations;
+      const lookbackDays = Math.max(1, Math.min(365, Number(config.lookbackDays) || 14));
       // Если единый список операций ГПБ не содержит ID счёта/карты —
       // ОСНОВНОЙ способ: переход по прямому маршруту SPA ГПБ /history/<extId>/main по каждому продукту
       // (карты первыми, затем счета/вклады). Сам фронтенд банка подписывает каждый запрос свежими x-gib-*
-      // и отправляет POST /operation/list/main с extIds: [<extId>], что даёт 100% точную привязку без гонок.
-      // РЕЗЕРВНЫЙ способ: DOM-фильтр «Карты и счета» только для продуктов, не покрытых маршрутом.
+      // и отправляет POST /operation/list/main с extIds: [<extId>].
+      // После сбора собираем чистый список ИЗ ПРОВЕРЕННЫХ ПОПРОДУКТОВЫХ ОТВЕТОВ без дублей общей ленты!
       const unattributedBefore = rawOperations.filter((o) => !o.accountAttributed).length;
       if (!usedDomFallback && accountsMap.size > 1 && unattributedBefore > 0) {
         const seenAccIds = new Set();
@@ -1894,7 +2005,14 @@ export async function runGpbPlaywright({
             getOpsResponseCount: () => opsResponseCount,
             getOpsErrorResponseCount: () => opsErrorResponseCount,
             getLastOpsEvent: () => lastOpsEvent,
-            getAttributedCount: () => rawOperations.filter((o) => o.accountAttributed).length,
+            getProductEvent: (bankAccId) => singleProductEventByBankAccId.get(bankAccId) || null,
+            getProductOps: (bankAccId) => singleProductOpsByBankAccId.get(bankAccId) || [],
+            getAttributedCount: () => {
+              let total = 0;
+              for (const list of singleProductOpsByBankAccId.values()) total += list.length;
+              return total;
+            },
+            maxExtraPages: lookbackDays > 30 ? 6 : 4,
             coveredIds: coveredByRoute,
             stats: extractStats.perProductHistory,
             logger,
@@ -1919,12 +2037,31 @@ export async function runGpbPlaywright({
           });
           activeFilterAccount = null;
         }
+
+        if (singleProductOpsByBankAccId.size > 0) {
+          const allProductsCovered =
+            readableAccounts.length > 0 &&
+            readableAccounts.every((a) => singleProductEventByBankAccId.has(a.bankAccountId));
+          const rec = reconcileOperationsWithGeneralFeed({
+            orderedAccounts: readableAccounts,
+            singleProductOpsByBankAccId,
+            generalFeedOperations,
+            dropUnmatchedGeneral: allProductsCovered,
+          });
+          reconciledOperations = rec.operations;
+          extractStats.perProductHistory.dedupDiagnostics = rec.dedupDiagnostics;
+          extractStats.perProductHistory.possibleTransferPairsCount = rec.possibleTransferPairsCount;
+          logger.info(
+            'gpb',
+            `Сведение операций: попродуктовых=${rec.dedupDiagnostics.singleProductTotal}, общая_лента=${rec.dedupDiagnostics.generalTotal} (совпало_по_id=${rec.dedupDiagnostics.matchedByExtOpId}, boutrnno=${rec.dedupDiagnostics.matchedByBoutrnno}, дата+сумма=${rec.dedupDiagnostics.matchedByDateAmtDesc}, отброшено_лишних=${rec.dedupDiagnostics.generalDroppedUnmatched}, оставлено_общих=${rec.dedupDiagnostics.generalOnlyKept}), пар_переводов≈${rec.possibleTransferPairsCount}`
+          );
+        }
       }
 
-      extractStats.perProductHistory.opsAttributed = rawOperations.filter(
+      extractStats.perProductHistory.opsAttributed = reconciledOperations.filter(
         (o) => o.accountAttributed
       ).length;
-      extractStats.perProductHistory.opsUnattributed = rawOperations.filter(
+      extractStats.perProductHistory.opsUnattributed = reconciledOperations.filter(
         (o) => !o.accountAttributed
       ).length;
       if (extractStats.perProductHistory.routeAttempted > 0) {
@@ -1941,6 +2078,9 @@ export async function runGpbPlaywright({
           `Итог DOM-фильтра: контейнер=${pph.filterContainerFound ? pph.filterContainerTag || 'да' : 'нет'}, чекбоксов=${pph.filterCheckboxCount}, сопоставлено=${pph.matched}, кликов=${pph.filterClickedCount}, проверено=${pph.filterCheckedVerifiedCount}, «Показать»=${pph.filterShowBtnClicked}, ответов_API=${pph.filterApiResponsesReceived} (ошибок=${pph.filterApiErrorResponsesReceived}), привязано=${pph.opsAttributed}/${pph.opsAttributed + pph.opsUnattributed} (+${pph.filterOpsAttributedDelta}), время=${pph.filterElapsedMs}мс`
         );
       }
+      // Переносим сведённый список наружу блока
+      rawOperations.length = 0;
+      rawOperations.push(...reconciledOperations);
     }
 
     // Применяем фильтр периода синхронизации (lookbackDays)
@@ -1953,6 +2093,14 @@ export async function runGpbPlaywright({
     extractStats.perProductHistory.opsUnattributedInWindow = finalOperations.filter(
       (o) => !o.accountAttributed
     ).length;
+    const bankRange = extractStats.perProductHistory.bankReqDateRange;
+    const bankRangeDays =
+      bankRange?.from && bankRange?.to
+        ? Math.max(
+            0,
+            Math.round((new Date(bankRange.to).getTime() - new Date(bankRange.from).getTime()) / 86400000) + 1
+          )
+        : null;
     dateWindowInfo = {
       lookbackDays,
       from: filtered.from,
@@ -1960,12 +2108,15 @@ export async function runGpbPlaywright({
       operationsBeforeFilter: rawOperations.length,
       operationsAfterFilter: finalOperations.length,
       filteredOut: filtered.filteredOut,
+      bankReqDateRange: bankRange,
       note:
-        lookbackDays > 30
-          ? 'Стандартный экран истории ГПБ загружает ~1 месяц; для более глубокого периода выберите диапазон в ЛК.'
+        lookbackDays > 30 && bankRangeDays !== null && bankRangeDays < lookbackDays
+          ? `В настройках указано ${lookbackDays} дн., но стандартный фильтр истории ГПБ запрашивает ${bankRangeDays} дн. (${bankRange.from} — ${bankRange.to}).`
+          : lookbackDays > 30
+          ? 'Стандартный экран истории ГПБ загружает ~1 месяц; для более глубокого периода потребуется переключение диапазона дат в ЛК.'
           : null,
     };
-    if (lookbackDays > 30) {
+    if (dateWindowInfo.note) {
       logger.info('gpb', dateWindowInfo.note);
     }
     if (filtered.filteredOut > 0) {
@@ -2056,6 +2207,8 @@ export async function runGpbPlaywright({
     opsReqTemplate = null;
     extIdsByBankAccountId.clear();
     bankAccountIdByExtId.clear();
+    singleProductOpsByBankAccId.clear();
+    singleProductEventByBankAccId.clear();
     if (page && !page.isClosed()) {
       if (onConsole) page.off('console', onConsole);
       if (onPageError) page.off('pageerror', onPageError);
@@ -3078,6 +3231,7 @@ export function extractOperationsFromPayload(
           pickText(node.category) ||
           '',
         bankOperationId: opId,
+        bankBoutrnno: pickText(node.boutrnno) || '',
       };
       existingByKey.set(rawKey, entry);
       if (opId) {
@@ -3296,10 +3450,159 @@ export async function collectPerProductHistoryViaApi({
   }
 }
 
+function normDedupDesc(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function opMinuteKey(op) {
+  const min = String(op.date || '').slice(0, 16);
+  const amt = Number(op.amount).toFixed(2);
+  return `${min}|${amt}|${normDedupDesc(op.description)}`;
+}
+
+/**
+ * Собирает чистый список операций из проверенных попродуктовых ответов (карты первыми,
+ * затем накопительные/текущие счета и вклады) и убирает любые дубли из общей ленты.
+ * Противоположные ноги внутреннего перевода (разные счета + разный знак) всегда сохраняются!
+ */
+export function reconcileOperationsWithGeneralFeed({
+  orderedAccounts = [],
+  singleProductOpsByBankAccId = new Map(),
+  generalFeedOperations = [],
+  dropUnmatchedGeneral = false,
+}) {
+  const out = [];
+  const seenByOpId = new Map();
+  const seenByBoutrnno = new Map();
+  const seenByMinuteSig = new Set();
+
+  const registerVerified = (op) => {
+    const sign = Math.sign(Number(op.amount) || 0);
+    if (op.bankOperationId) {
+      const list = seenByOpId.get(op.bankOperationId) || [];
+      list.push({ bankAccountId: op.bankAccountId, sign });
+      seenByOpId.set(op.bankOperationId, list);
+    }
+    if (op.bankBoutrnno) {
+      const list = seenByBoutrnno.get(op.bankBoutrnno) || [];
+      list.push({ bankAccountId: op.bankAccountId, sign });
+      seenByBoutrnno.set(op.bankBoutrnno, list);
+    }
+    seenByMinuteSig.add(opMinuteKey(op));
+  };
+
+  // Сначала добавляем карты, затем счета/вклады в том же порядке
+  const accIdsOrdered = [];
+  for (const acc of orderedAccounts) {
+    if (acc?.bankAccountId && !accIdsOrdered.includes(acc.bankAccountId)) {
+      accIdsOrdered.push(acc.bankAccountId);
+    }
+  }
+  for (const accId of singleProductOpsByBankAccId.keys()) {
+    if (!accIdsOrdered.includes(accId)) {
+      accIdsOrdered.push(accId);
+    }
+  }
+
+  for (const accId of accIdsOrdered) {
+    const list = singleProductOpsByBankAccId.get(accId) || [];
+    for (const op of list) {
+      const sign = Math.sign(Number(op.amount) || 0);
+      if (op.bankOperationId) {
+        const prev = seenByOpId.get(op.bankOperationId) || [];
+        // Дубликат того же направления на том же или родительском счёте — пропускаем
+        // Противоположный знак на другом счёте (вторая нога перевода) — СОХРАНЯЕМ!
+        const hasSameSign = prev.some((p) => p.sign === sign);
+        if (hasSameSign) continue;
+      }
+      if (op.bankBoutrnno) {
+        const prevB = seenByBoutrnno.get(op.bankBoutrnno) || [];
+        const hasSameSignB = prevB.some((p) => p.sign === sign);
+        if (hasSameSignB) continue;
+      }
+      const entry = { ...op, accountAttributed: true };
+      registerVerified(entry);
+      out.push(entry);
+    }
+  }
+
+  const singleProductTotal = out.length;
+  let matchedByExtOpId = 0;
+  let matchedByBoutrnno = 0;
+  let matchedByDateAmtDesc = 0;
+  let generalDroppedUnmatched = 0;
+  let generalOnlyKept = 0;
+
+  for (const gOp of generalFeedOperations || []) {
+    const sign = Math.sign(Number(gOp.amount) || 0);
+    if (
+      gOp.bankOperationId &&
+      (seenByOpId.get(gOp.bankOperationId) || []).some((p) => p.sign === sign)
+    ) {
+      matchedByExtOpId += 1;
+      continue;
+    }
+    if (
+      gOp.bankBoutrnno &&
+      (seenByBoutrnno.get(gOp.bankBoutrnno) || []).some((p) => p.sign === sign)
+    ) {
+      matchedByBoutrnno += 1;
+      continue;
+    }
+    if (seenByMinuteSig.has(opMinuteKey(gOp))) {
+      matchedByDateAmtDesc += 1;
+      continue;
+    }
+    if (dropUnmatchedGeneral) {
+      generalDroppedUnmatched += 1;
+      continue;
+    }
+    out.push({ ...gOp, accountAttributed: false });
+    generalOnlyKept += 1;
+  }
+
+  // Подсчитываем возможные пары переводов (разные привязанные счета, один день, равная сумма противоположных знаков)
+  let possibleTransferPairsCount = 0;
+  const usedIdx = new Set();
+  for (let i = 0; i < out.length; i += 1) {
+    if (usedIdx.has(i) || !out[i].accountAttributed || out[i].amount >= 0) continue;
+    const dayI = String(out[i].date || '').slice(0, 10);
+    const absI = Math.abs(Number(out[i].amount) || 0);
+    for (let j = 0; j < out.length; j += 1) {
+      if (i === j || usedIdx.has(j) || !out[j].accountAttributed || out[j].amount <= 0) continue;
+      if (out[j].bankAccountId === out[i].bankAccountId) continue;
+      if (String(out[j].date || '').slice(0, 10) !== dayI) continue;
+      if (Math.abs(Math.abs(Number(out[j].amount) || 0) - absI) < 0.01) {
+        usedIdx.add(i);
+        usedIdx.add(j);
+        possibleTransferPairsCount += 1;
+        break;
+      }
+    }
+  }
+
+  return {
+    operations: out,
+    possibleTransferPairsCount,
+    dedupDiagnostics: {
+      singleProductTotal,
+      generalTotal: (generalFeedOperations || []).length,
+      matchedByExtOpId,
+      matchedByBoutrnno,
+      matchedByDateAmtDesc,
+      generalDroppedUnmatched,
+      generalOnlyKept,
+    },
+  };
+}
+
 /**
  * Точная привязка операций через собственный SPA-маршрут ГПБ /history/<extId>/main.
- * Фронтенд банка сам подписывает POST /omni-operation-history/api/v3/client/operation/list/main
- * свежими антифрод-заголовками x-gib-* и передаёт extIds: [<extId>].
+ * Ждёт строго ответ POST /operation/list/main с extIds: [<extId>] именно для текущего продукта
+ * (без off-by-one гонки между соседними переходами!).
  */
 export async function collectPerProductHistoryViaRoute({
   page,
@@ -3309,7 +3612,10 @@ export async function collectPerProductHistoryViaRoute({
   getOpsResponseCount,
   getOpsErrorResponseCount = () => 0,
   getLastOpsEvent = () => null,
+  getProductEvent = null,
+  getProductOps = null,
   getAttributedCount = () => 0,
+  maxExtraPages = 4,
   coveredIds = new Set(),
   stats,
   logger,
@@ -3331,6 +3637,10 @@ export async function collectPerProductHistoryViaRoute({
     `Маршрутная привязка операций: обход ${ordered.length} продуктов через /history/<id>/main...`
   );
 
+  let spaWorks = true;
+  const resolveEventForAcc = (bankAccId) =>
+    typeof getProductEvent === 'function' ? getProductEvent(bankAccId) : getLastOpsEvent();
+
   for (const acc of ordered) {
     const rawExtId = String(extIdMap.get(acc.bankAccountId) || '').trim();
     if (!rawExtId) continue;
@@ -3340,13 +3650,15 @@ export async function collectPerProductHistoryViaRoute({
     const beforeResp = getOpsResponseCount();
     const beforeErr = getOpsErrorResponseCount();
     const beforeAttr = getAttributedCount();
+    const prevAccEvSeq = resolveEventForAcc(acc.bankAccountId)?.seq || 0;
+    const prevAccEvAt = resolveEventForAcc(acc.bankAccountId)?.at || 0;
     const targetPath = `/history/${encodeURIComponent(rawExtId)}/main`;
     const targetUrl = `https://ib.online.gpb.ru${targetPath}`;
 
     const stepTrace = {
       kind: acc.kind || 'unknown',
       hasLast4: Boolean(acc.last4),
-      method: 'spa',
+      method: spaWorks ? 'spa' : 'goto',
       extIdsMatched: false,
       extIdsLen: 0,
       apiRespDelta: 0,
@@ -3354,84 +3666,106 @@ export async function collectPerProductHistoryViaRoute({
       opsInResp: 0,
       attrDelta: 0,
       pagesFetched: 0,
+      oldestDate: null,
+      newestDate: null,
+      hasExtOpId: false,
+      hasBoutrnno: false,
       elapsedMs: 0,
       skipReason: null,
     };
 
-    const waitForSingleProductResponse = async (timeoutMs) => {
+    const waitForThisProductEvent = async (timeoutMs) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        const curResp = getOpsResponseCount();
-        const ev = getLastOpsEvent();
-        if (curResp > beforeResp) {
-          // Ждём короткую паузу, если пришёл общий ответ, а следом идёт ответ конкретного продукта
-          if (ev && ev.matchedSingleExtId && ev.matchedBankAccountId === acc.bankAccountId) {
-            await page.waitForTimeout(250);
-            return ev;
-          }
-          if (ev && ev.extIdsLen === 1) {
-            await page.waitForTimeout(250);
-            return ev;
-          }
+        const prodEv = resolveEventForAcc(acc.bankAccountId);
+        if (
+          prodEv &&
+          prodEv.matchedBankAccountId === acc.bankAccountId &&
+          (prodEv.seq > prevAccEvSeq || (prodEv.hasError && prodEv.at > prevAccEvAt))
+        ) {
+          await page.waitForTimeout(250);
+          return prodEv;
         }
-        if (getOpsErrorResponseCount() > beforeErr) {
-          await page.waitForTimeout(200);
-          return getLastOpsEvent();
-        }
-        await page.waitForTimeout(160);
+        await page.waitForTimeout(180);
       }
-      return getOpsResponseCount() > beforeResp ? getLastOpsEvent() : null;
+      const fallbackProdEv = resolveEventForAcc(acc.bankAccountId);
+      if (
+        fallbackProdEv &&
+        fallbackProdEv.matchedBankAccountId === acc.bankAccountId &&
+        (fallbackProdEv.seq > prevAccEvSeq || (fallbackProdEv.hasError && fallbackProdEv.at > prevAccEvAt))
+      ) {
+        return fallbackProdEv;
+      }
+      return null;
     };
 
     try {
       setActiveAccount(acc);
 
-      // Попытка 1: лёгкая SPA-навигация (не перезагружает страницу и сохраняет контекст скрипта банка)
-      await page
-        .evaluate((pathStr) => {
-          window.history.pushState({}, '', pathStr);
-          window.dispatchEvent(new PopStateEvent('popstate'));
-        }, targetPath)
-        .catch(() => {});
+      let ev = null;
+      if (spaWorks) {
+        await page
+          .evaluate((pathStr) => {
+            window.history.pushState({}, '', pathStr);
+            window.dispatchEvent(new PopStateEvent('popstate'));
+          }, targetPath)
+          .catch(() => {});
 
-      let ev = await waitForSingleProductResponse(2000);
-      const gotTargetResp =
-        Boolean(ev && !ev.hasError && ev.matchedBankAccountId === acc.bankAccountId);
+        ev = await waitForThisProductEvent(1600);
+        if (ev && !ev.hasError) {
+          stats.routeSpaHits = (stats.routeSpaHits || 0) + 1;
+        } else {
+          // Если SPA не реагирует на pushState — на следующих продуктах сразу делаем goto (экономия ~10 сек)
+          spaWorks = false;
+        }
+      }
 
-      // Попытка 2: полноценный переход на https://ib.online.gpb.ru/history/<extId>/main
-      if (!gotTargetResp && !(ev?.hasError && ev?.matchedSingleExtId)) {
+      if (!ev) {
         stepTrace.method = 'goto';
         stats.routeGotoFallbacks = (stats.routeGotoFallbacks || 0) + 1;
         await page
-          .goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 })
+          .goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 20000 })
           .catch(() => {});
-        ev = await waitForSingleProductResponse(5500);
-      } else if (gotTargetResp) {
-        stats.routeSpaHits = (stats.routeSpaHits || 0) + 1;
+        // Даём Docker Chromium до 18 сек на полную загрузку чанков SPA и отправку POST /operation/list/main
+        ev = await waitForThisProductEvent(18000);
       }
 
-      // Дозагружаем дополнительные страницы, если на первой странице операций больше, чем pageSize=20
-      let pagesFetched = getOpsResponseCount() > beforeResp ? 1 : 0;
+      // Дозагружаем дополнительные страницы, если у продукта больше 20 операций
+      let pagesFetched = ev ? 1 : 0;
       let totalOpsInResp = ev?.opsSeen || 0;
       if (ev && !ev.hasError && ev.isLastPage === false) {
-        for (let extraPage = 0; extraPage < 3; extraPage += 1) {
-          const prevRespSeq = getOpsResponseCount();
-          await page.mouse.wheel(0, 1400).catch(() => {});
-          const moreDeadline = Date.now() + 2600;
-          let gotMore = false;
+        for (let extraPage = 0; extraPage < maxExtraPages; extraPage += 1) {
+          const prevSeq = resolveEventForAcc(acc.bankAccountId)?.seq || 0;
+          await page.mouse.wheel(0, 1600).catch(() => {});
+          const moreDeadline = Date.now() + 3500;
+          let moreEv = null;
           while (Date.now() < moreDeadline) {
-            if (getOpsResponseCount() > prevRespSeq) {
-              gotMore = true;
+            const probe = resolveEventForAcc(acc.bankAccountId);
+            if (probe && probe.matchedBankAccountId === acc.bankAccountId && probe.seq > prevSeq) {
+              moreEv = probe;
               break;
             }
-            await page.waitForTimeout(180);
+            await page.waitForTimeout(200);
           }
-          if (!gotMore) break;
+          if (!moreEv) break;
           pagesFetched += 1;
-          const moreEv = getLastOpsEvent();
-          totalOpsInResp += moreEv?.opsSeen || 0;
-          if (!moreEv || moreEv.isLastPage !== false) break;
+          totalOpsInResp += moreEv.opsSeen || 0;
+          if (moreEv.isLastPage !== false) break;
         }
+      }
+
+      const prodOps = typeof getProductOps === 'function' ? getProductOps(acc.bankAccountId) : [];
+      if (Array.isArray(prodOps) && prodOps.length > 0) {
+        const dates = prodOps
+          .map((o) => String(o.date || '').slice(0, 10))
+          .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+          .sort();
+        if (dates.length > 0) {
+          stepTrace.oldestDate = dates[0];
+          stepTrace.newestDate = dates[dates.length - 1];
+        }
+        stepTrace.hasExtOpId = prodOps.some((o) => Boolean(o.bankOperationId));
+        stepTrace.hasBoutrnno = prodOps.some((o) => Boolean(o.bankBoutrnno));
       }
 
       stepTrace.apiRespDelta = getOpsResponseCount() - beforeResp;
@@ -3447,8 +3781,10 @@ export async function collectPerProductHistoryViaRoute({
       if (stepTrace.extIdsMatched) {
         stats.routeSucceeded = (stats.routeSucceeded || 0) + 1;
         coveredIds.add(acc.bankAccountId);
+      } else if (ev?.hasError) {
+        stepTrace.skipReason = 'api_error';
       } else if (stepTrace.apiRespDelta === 0) {
-        stepTrace.skipReason = stepTrace.apiErrDelta > 0 ? 'api_error' : 'no_ops_response';
+        stepTrace.skipReason = 'no_ops_response';
       } else {
         stepTrace.skipReason = 'ext_id_mismatch';
       }
@@ -3463,7 +3799,7 @@ export async function collectPerProductHistoryViaRoute({
       }
     }
 
-    await page.waitForTimeout(220 + Math.floor(Math.random() * 140));
+    await page.waitForTimeout(250 + Math.floor(Math.random() * 150));
   }
 
   stats.routeOpsAttributedDelta = getAttributedCount() - baseAttributed;

@@ -101,7 +101,6 @@ export function startAddonWebServer({
   const html = renderAddonWebUi();
   const shotPath = path.join(config.debugDir, 'gpb_latest.png');
   const reportPath = path.join(config.debugDir, 'report_latest.json');
-  const mobileReportPath = path.join(config.debugDir, 'gpb_mobile_report_latest.json');
   const htmlDumpPath = path.join(config.debugDir, 'gpb_dom_latest.html');
   const structurePath = path.join(config.debugDir, 'gpb_structure_latest.json');
 
@@ -137,9 +136,7 @@ export function startAddonWebServer({
         mode: syncEngine.lastRunMode,
         gpbConnected: Boolean(state.gpbConnected),
         gpbSessionExpired: Boolean(state.gpbSessionExpired),
-        gpbTransportMode: config.gpbTransportMode || 'playwright',
         sessionInfo: typeof syncEngine.getSessionInfo === 'function' ? syncEngine.getSessionInfo() : null,
-        mobileStatus: typeof syncEngine.getMobileStatus === 'function' ? syncEngine.getMobileStatus() : null,
         lastSyncAt: state.lastSyncAt,
         lastSummary: state.lastSummary || null,
         stats: state.stats || { created: 0, skipped: 0, transfers: 0, blockedThirdParty: 0 },
@@ -212,11 +209,9 @@ export function startAddonWebServer({
           : null;
       sendJson(res, 200, {
         hasReport: fs.existsSync(reportPath),
-        hasMobileReport: fs.existsSync(mobileReportPath),
         hasHtml: fs.existsSync(htmlDumpPath),
         hasScreenshot: fs.existsSync(shotPath),
         hasStructureDump: fs.existsSync(structurePath),
-        mobileStatus: typeof syncEngine.getMobileStatus === 'function' ? syncEngine.getMobileStatus() : null,
         zenStatus,
         lastError: state.sources?.gazprombank?.error || null,
         summary: report
@@ -281,16 +276,6 @@ export function startAddonWebServer({
       return;
     }
 
-    if (req.method === 'GET' && pathname === '/api/debug/mobile-report') {
-      sendAttachment(
-        res,
-        mobileReportPath,
-        'gpb-mobile-debug-report.json',
-        'application/json; charset=utf-8'
-      );
-      return;
-    }
-
     if (req.method === 'GET' && pathname === '/api/debug/html') {
       sendAttachment(res, htmlDumpPath, 'gpb-dom-sanitized.html', 'text/html; charset=utf-8');
       return;
@@ -320,7 +305,8 @@ export function startAddonWebServer({
         firefly_url: config.fireflyUrl,
         firefly_token_saved: Boolean(config.fireflyToken || vault.has('firefly_token')),
         gpb_entry_url: config.gpbEntryUrl || 'https://online.gpb.ru/',
-        gpb_transport_mode: config.gpbTransportMode || 'playwright',
+        gpb_phone_saved: Boolean(vault.has('gpb_phone')),
+        gpb_password_saved: Boolean(vault.has('gpb_password')),
         gpb_access_code_saved: Boolean(vault.has('gpb_access_code')),
         proxy_url_saved: Boolean(config.proxyUrl || vault.has('proxy_url')),
         cron_schedule: config.cronSchedule,
@@ -352,6 +338,22 @@ export function startAddonWebServer({
           });
           return;
         }
+        if (body.clear_gpb_phone) {
+          vault.set('gpb_phone', '');
+        } else if (body.gpb_phone !== undefined && String(body.gpb_phone).trim() !== '') {
+          const digits = String(body.gpb_phone).replace(/\D/g, '');
+          if (digits.length < 10 || digits.length > 15) {
+            sendJson(res, 400, { error: 'Некорректный номер телефона ГПБ (ожидается 10–15 цифр)' });
+            return;
+          }
+          const normalizedPhone = digits.length === 11 && digits.startsWith('8') ? `7${digits.slice(1)}` : digits;
+          vault.set('gpb_phone', `+${normalizedPhone}`);
+        }
+        if (body.clear_gpb_password) {
+          vault.set('gpb_password', '');
+        } else if (body.gpb_password !== undefined && String(body.gpb_password).trim() !== '') {
+          vault.set('gpb_password', String(body.gpb_password));
+        }
         if (body.clear_gpb_access_code) {
           vault.set('gpb_access_code', '');
         } else if (body.gpb_access_code !== undefined && String(body.gpb_access_code).trim() !== '') {
@@ -375,9 +377,6 @@ export function startAddonWebServer({
           gpb_entry_url: body.gpb_entry_url
             ? String(body.gpb_entry_url).trim()
             : config.gpbEntryUrl || 'https://online.gpb.ru/',
-          gpb_transport_mode: ['playwright', 'mobile_api'].includes(body.gpb_transport_mode)
-            ? body.gpb_transport_mode
-            : config.gpbTransportMode || 'playwright',
           cron_schedule: String(body.cron_schedule || '15 */4 * * *').trim(),
           lookback_days: Math.min(365, Math.max(1, Number(body.lookback_days) || 14)),
           otp_timeout_seconds: Math.min(900, Math.max(30, Number(body.otp_timeout_seconds) || 180)),
@@ -459,45 +458,6 @@ export function startAddonWebServer({
         return;
       }
       await syncEngine.resetGpb();
-      sendJson(res, 200, { ok: true });
-      return;
-    }
-
-    if (req.method === 'GET' && pathname === '/api/gpb/mobile/status') {
-      sendJson(res, 200, syncEngine.getMobileStatus());
-      return;
-    }
-
-    if (req.method === 'POST' && pathname === '/api/gpb/mobile/probe') {
-      if (syncEngine.running) {
-        sendJson(res, 409, { error: 'Операция уже выполняется' });
-        return;
-      }
-      void syncEngine
-        .probeMobile()
-        .catch((err) => logger.warn('gpb-mobile', `Ошибка диагностики мобильного API: ${err.message}`));
-      sendJson(res, 202, { ok: true });
-      return;
-    }
-
-    if (req.method === 'POST' && pathname === '/api/gpb/mobile/connect') {
-      if (syncEngine.running) {
-        sendJson(res, 409, { error: 'Операция уже выполняется' });
-        return;
-      }
-      void syncEngine
-        .connectMobile()
-        .catch((err) => logger.warn('gpb-mobile', `Ошибка входа мобильного API: ${err.message}`));
-      sendJson(res, 202, { ok: true });
-      return;
-    }
-
-    if (req.method === 'POST' && pathname === '/api/gpb/mobile/reset') {
-      if (syncEngine.running) {
-        sendJson(res, 409, { error: 'Нельзя сбросить токены во время активной операции' });
-        return;
-      }
-      syncEngine.resetMobile({ resetDeviceId: false });
       sendJson(res, 200, { ok: true });
       return;
     }

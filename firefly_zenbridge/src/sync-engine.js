@@ -13,13 +13,6 @@ import {
   keepWarmGpbSessionAlive,
   runGpbPlaywright,
 } from './parsers/gpb-playwright.js';
-import {
-  getGpbMobileStatus,
-  probeGpbMobileProtocol,
-  resetGpbMobileSession,
-  runGpbMobileConnect,
-  runGpbMobileSync,
-} from './gpb-mobile/index.js';
 
 export function buildExternalId({
   source,
@@ -65,6 +58,24 @@ export class SyncEngine {
     }
   }
 
+  getGpbPhone() {
+    try {
+      const val = String(this.vault?.get('gpb_phone') || '').trim();
+      const digits = val.replace(/\D/g, '');
+      return digits.length >= 10 && digits.length <= 15 ? val : '';
+    } catch {
+      return '';
+    }
+  }
+
+  getGpbPassword() {
+    try {
+      return String(this.vault?.get('gpb_password') || '');
+    } catch {
+      return '';
+    }
+  }
+
   loadState() {
     if (!fs.existsSync(this.config.stateFile)) {
       return {
@@ -102,51 +113,6 @@ export class SyncEngine {
 
   getSessionInfo() {
     return getGpbSessionInfo(this.config);
-  }
-
-  getMobileStatus() {
-    return getGpbMobileStatus({ vault: this.vault, logger: this.logger });
-  }
-
-  async probeMobile() {
-    if (this.running) {
-      return { skipped: true, reason: 'Операция уже выполняется' };
-    }
-    this.running = true;
-    this.lastRunMode = 'mobile_probe';
-    try {
-      return await probeGpbMobileProtocol({
-        config: this.config,
-        vault: this.vault,
-        logger: this.logger,
-      });
-    } finally {
-      this.running = false;
-      this.lastRunMode = null;
-    }
-  }
-
-  async connectMobile() {
-    if (this.running) {
-      return { skipped: true, reason: 'Операция уже выполняется' };
-    }
-    this.running = true;
-    this.lastRunMode = 'mobile_connect';
-    try {
-      return await runGpbMobileConnect({
-        config: this.config,
-        vault: this.vault,
-        otpQueue: this.otpQueue,
-        logger: this.logger,
-      });
-    } finally {
-      this.running = false;
-      this.lastRunMode = null;
-    }
-  }
-
-  resetMobile({ resetDeviceId = false } = {}) {
-    resetGpbMobileSession({ vault: this.vault, logger: this.logger, resetDeviceId });
   }
 
   getOperationsPreview() {
@@ -294,24 +260,28 @@ export class SyncEngine {
         this.lastOperationsPreview = [...normalized.operations]
           .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
           .slice(0, 50)
-          .map((op) => ({
-            date: op.date,
-            description: String(op.description || '').slice(0, 140),
-            amount: Number(op.amount) || 0,
-            currency: op.currency || this.config.accountCurrency || 'RUB',
-            account:
+          .map((op) => {
+            const isAttributed =
               op.type === 'transfer'
+                ? true
+                : attributedByExtId.get(op.externalId) !== false;
+            return {
+              date: op.date,
+              description: String(op.description || '').slice(0, 140),
+              amount: Number(op.amount) || 0,
+              currency: op.currency || this.config.accountCurrency || 'RUB',
+              account: !isAttributed
+                ? 'Не определён (общая лента)'
+                : op.type === 'transfer'
                 ? `${op.sourceAccount} → ${op.destinationAccount}`
                 : op.type === 'deposit'
                 ? op.destinationAccount
                 : op.sourceAccount,
-            type: op.type,
-            category: String(op.category || '').slice(0, 60),
-            accountAttributed:
-              op.type === 'transfer'
-                ? true
-                : attributedByExtId.get(op.externalId) !== false,
-          }));
+              type: op.type,
+              category: String(op.category || '').slice(0, 60),
+              accountAttributed: isAttributed,
+            };
+          });
         this.lastOperationsDateWindow = result.dateWindow || null;
         this.lastOperationsUpdatedAt = new Date().toISOString();
         this.lastOperationsMeta = {
@@ -513,28 +483,6 @@ export class SyncEngine {
   }
 
   async fetchGpb({ interactive = false, dumpOnly = false }) {
-    if (!interactive && this.config.gpbTransportMode === 'mobile_api') {
-      try {
-        const mobileRes = await runGpbMobileSync({
-          config: this.config,
-          vault: this.vault,
-          logger: this.logger,
-        });
-        if (mobileRes.diagnosis !== 'LOGIN_REQUIRED' && mobileRes.accounts?.length > 0) {
-          return mobileRes;
-        }
-        this.logger.warn(
-          'sync',
-          `Мобильный API вернул ${mobileRes.diagnosis} — выполняется переход на Playwright`
-        );
-      } catch (err) {
-        this.logger.warn(
-          'sync',
-          `Мобильный API недоступен (${err.message}), переход на Playwright fallback`
-        );
-      }
-    }
-
     let zenStatus = this.zenRuntime.inspectRepo('gazprombank');
     if (!dumpOnly && !interactive && this.config.enableZenPlugins) {
       try {
@@ -588,6 +536,8 @@ export class SyncEngine {
       interactive,
       zenStatus,
       gpbAccessCode: this.getGpbAccessCode(),
+      gpbPhone: this.getGpbPhone(),
+      gpbPassword: this.getGpbPassword(),
     });
   }
 }
